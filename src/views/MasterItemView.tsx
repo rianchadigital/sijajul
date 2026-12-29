@@ -218,6 +218,19 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
   };
 
   const handleExport = () => {
+    const columns = [
+      'No',
+      'Kode Barang',
+      'Nama Barang',
+      'Kategori',
+      'Satuan',
+      'Harga Satuan (Rp)',
+      'Sumber Anggaran',
+      'Spesifikasi',
+      'Stok Minimum',
+      'Status',
+      'Keterangan',
+    ];
     const formatted = items.map((i, idx) => ({
       'No': idx + 1,
       'Kode Barang': i.kodeBarang,
@@ -229,9 +242,15 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
       'Spesifikasi': i.spesifikasi,
       'Stok Minimum': i.stokMinimum,
       'Status': i.statusAktif ? 'Aktif' : 'Nonaktif',
-      'Keterangan': i.keterangan
+      'Keterangan': i.keterangan,
     }));
-    ExcelService.exportToExcel(formatted, 'Master_Barang_Puskesmas_KSS', 'Master Barang');
+    ExcelService.exportToExcel(
+      formatted,
+      'Master_Barang_Puskesmas_KSS',
+      'Master Barang',
+      columns,
+      'DATA MASTER BARANG - SI JAJUL PUSKESMAS KEPULAUAN SERIBU SELATAN'
+    );
     showToast('Data master barang berhasil diexport ke Excel.', 'success');
   };
 
@@ -265,13 +284,17 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
         errorCount: result.errorCount
       });
       if (result.totalRows === 0) {
-        showToast('File Excel kosong atau tidak memiliki baris data barang.', 'error');
+        showToast('Tidak ditemukan baris data barang yang cocok. Pastikan file memiliki kolom "Nama Barang".', 'error');
       } else {
-        showToast(`Berhasil membaca ${result.totalRows} baris data dari Excel. Silakan periksa preview.`, 'success');
+        showToast(
+          `Berhasil membaca ${result.totalRows} baris dari sheet "${result.detectedSheet || 'Utama'}" (header baris ${result.detectedHeaderRow || 1}).`,
+          'success'
+        );
       }
     } catch (err: any) {
       showToast(err?.message || 'Gagal membaca file Excel.', 'error');
       setParsedRows([]);
+      setImportStats({ totalRows: 0, validCount: 0, updateCount: 0, errorCount: 0 });
     } finally {
       setIsParsing(false);
     }
@@ -282,6 +305,7 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
     if (file) {
       processFile(file);
     }
+    e.target.value = '';
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -445,10 +469,6 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
               <Package className="w-6 h-6 text-teal-800" />
               Master Data Barang Persediaan
             </h1>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-emerald-50 text-emerald-800 border border-emerald-200">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-              Auto-Sync 1 Detik: Aktif (Spreadsheet Terhubung)
-            </span>
           </div>
           <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
             Kelola katalog obat-obatan, BMHP, alkes, ATK, reagen lab, gizi, dan kebersihan Puskesmas secara real-time.
@@ -456,16 +476,15 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* SYNC SPREADSHEET BUTTON */}
           <button
             id="btn-sync-spreadsheet-barang"
             onClick={handlePullFromSpreadsheet}
             disabled={isSyncingSheets}
             className="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs transition-all cursor-pointer"
-            title="Tarik data master barang terbaru secara real-time dari Google Spreadsheet"
+            title="Muat ulang data master barang terbaru dari database"
           >
             <RefreshCw className={`w-3.5 h-3.5 text-emerald-600 ${isSyncingSheets ? 'animate-spin' : ''}`} />
-            <span>{isSyncingSheets ? 'Menyinkronkan...' : 'Sinkron Spreadsheet'}</span>
+            <span>{isSyncingSheets ? 'Memuat...' : 'Muat Ulang Data'}</span>
           </button>
 
           {/* IMPORT EXCEL BUTTON */}
@@ -948,6 +967,10 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
                   <span>
                     Siap diproses: <strong className="text-slate-800">{importStats.validCount + importStats.updateCount}</strong> dari {importStats.totalRows} baris.
                   </span>
+                ) : importFile && !isParsing ? (
+                  <span className="text-rose-600 font-semibold">
+                    Data belum terbaca. Pastikan file memiliki judul kolom &quot;Nama Barang&quot; lalu unggah ulang.
+                  </span>
                 ) : (
                   <span>Unggah file untuk melihat data dan melakukan validasi.</span>
                 )}
@@ -1134,7 +1157,7 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
                     onChange={(e) => setSatuan(e.target.value)}
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-semibold text-slate-800"
                   >
-                    {['Pcs', 'Box', 'Botol', 'Rim', 'Ampul', 'Vial', 'Strip', 'Tablet', 'Set', 'Roll', 'Galon', 'Paket', 'Unit'].map(s => (
+                    {['Pak', 'Paket', 'Buah', 'Pcs', 'Box', 'Botol', 'Rim', 'Ampul', 'Vial', 'Strip', 'Tablet', 'Set', 'Roll', 'Galon', 'Unit'].map(s => (
                       <option key={s} value={s}>{s}</option>
                     ))}
                   </select>

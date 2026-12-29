@@ -287,6 +287,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ currentUser }) => {
   const headers = getTableHeaders();
 
   const handleExportExcel = () => {
+    const exportColumns = ['No', ...headers];
     const formatted = rows.map((r: any, idx: number) => ({
       'No': idx + 1,
       [headers[0]]: r.col1,
@@ -298,7 +299,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ currentUser }) => {
       [headers[6]]: r.col7,
       [headers[7]]: r.col8,
     }));
-    ExcelService.exportToExcel(formatted, reportTitles[reportType].replace(/\s+/g, '_'), 'Laporan');
+    ExcelService.exportToExcel(
+      formatted,
+      reportTitles[reportType].replace(/\s+/g, '_'),
+      'Laporan',
+      exportColumns,
+      `${reportTitles[reportType].toUpperCase()} - SI JAJUL PUSKESMAS KEPULAUAN SERIBU SELATAN`
+    );
   };
 
   const handleExportPdf = () => {

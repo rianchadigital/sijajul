@@ -17,6 +17,7 @@ export interface User {
   telepon?: string;
   noHp?: string;
   email?: string;
+  hasPassword?: boolean;
 }
 
 export type WarehouseType = 'GUDANG_BESAR' | 'SUB_GUDANG';

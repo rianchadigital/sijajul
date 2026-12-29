@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { PanelLeftOpen } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { PanelLeftOpen, Loader2 } from 'lucide-react';
+import { auth, logOut, hasActiveSessionToken } from './lib/firebase';
 import { storageService } from './services/storageService';
-import { gasService } from './services/gasService';
-import { User, Notification } from './types';
+import { dbSyncService } from './services/dbSyncService';
+import { User } from './types';
 
 // Layout Components
 import { Navbar } from './components/layout/Navbar';
@@ -37,7 +39,8 @@ import { ProposalView } from './views/ProposalView';
 import { IncomingItemView } from './views/IncomingItemView';
 
 export default function App() {
-  const [currentUser, setCurrentUser] = useState<User | null>(() => storageService.getCurrentUser());
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [activeView, setActiveView] = useState<string>(() => {
     if (typeof window !== 'undefined') {
       try {
@@ -61,9 +64,9 @@ export default function App() {
 
   const handleToggleSidebar = () => {
     if (typeof window !== 'undefined' && window.innerWidth < 768) {
-      setSidebarOpen(prev => !prev);
+      setSidebarOpen((prev) => !prev);
     } else {
-      setIsSidebarCollapsed(prev => {
+      setIsSidebarCollapsed((prev) => {
         const next = !prev;
         if (typeof window !== 'undefined') {
           localStorage.setItem('sijajul_sidebar_collapsed', String(next));
@@ -78,21 +81,17 @@ export default function App() {
   const [pendingDroppingCount, setPendingDroppingCount] = useState(0);
   const [pendingReceivingCount, setPendingReceivingCount] = useState(0);
   const [unreadNotifsCount, setUnreadNotifsCount] = useState(0);
-
-  // Sync state & version
-  const [isSyncing, setIsSyncing] = useState(false);
-  const [syncVersion, setSyncVersion] = useState(0);
-  const [syncToast, setSyncToast] = useState<{ message: string; type: 'success' | 'info' } | null>(null);
+  const [, setSyncVersion] = useState(0);
 
   const refreshBadgesAndStats = useCallback(() => {
     const requests = storageService.getRequests();
     const droppings = storageService.getDroppings();
     const notifs = storageService.getNotifications();
 
-    const pendingAppr = requests.filter(r => r.status === 'DIAJUKAN' || r.status === 'DIPERIKSA').length;
-    const pendingDrp = requests.filter(r => r.status === 'DISETUJUI').length;
-    const pendingRec = droppings.filter(d => d.status !== 'SELESAI' && d.status !== 'DITERIMA').length;
-    const unread = notifs.filter(n => !(n.isRead || n.dibaca)).length;
+    const pendingAppr = requests.filter((r) => r.status === 'DIAJUKAN' || r.status === 'DIPERIKSA').length;
+    const pendingDrp = requests.filter((r) => r.status === 'DISETUJUI').length;
+    const pendingRec = droppings.filter((d) => d.status !== 'SELESAI' && d.status !== 'DITERIMA').length;
+    const unread = notifs.filter((n) => !(n.isRead || n.dibaca)).length;
 
     setPendingApprovalCount(pendingAppr);
     setPendingDroppingCount(pendingDrp);
@@ -100,76 +99,66 @@ export default function App() {
     setUnreadNotifsCount(unread);
   }, []);
 
-  const handleSyncData = useCallback(async () => {
-    setIsSyncing(true);
-    try {
-      const sheetsCfg = storageService.getSheetsConfig();
-      if (sheetsCfg.gasDeploymentUrl) {
-        const pullRes = await gasService.syncAllFromSheets();
-        refreshBadgesAndStats();
-        setSyncVersion(v => v + 1);
-        setSyncToast({
-          message: pullRes.message || 'Sinkronisasi real-time Google Spreadsheet berhasil!',
-          type: 'success'
-        });
-      } else {
-        const result = storageService.syncDatabase();
-        refreshBadgesAndStats();
-        setSyncVersion(v => v + 1);
-        setSyncToast({
-          message: `Sinkronisasi Database Berhasil: ${result.stats.items} barang, ${result.stats.warehouses} gudang ter-refresh.`,
-          type: 'success'
-        });
+  // Listen to Firebase Auth state & start silent 1-second PostgreSQL background refresh
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!active) return;
+      if (!fbUser) {
+        if (hasActiveSessionToken()) {
+          setAuthReady(true);
+          return;
+        }
+        dbSyncService.stopAutoRefresh();
+        storageService.setCurrentUser(null);
+        setCurrentUser(null);
+        setAuthReady(true);
+        return;
       }
-      setTimeout(() => {
-        setSyncToast(null);
-      }, 4000);
-    } catch (err: any) {
-      setSyncToast({
-        message: `Gagal sinkronisasi: ${err.message || 'Terjadi kesalahan sistem'}`,
-        type: 'info'
-      });
-      setTimeout(() => {
-        setSyncToast(null);
-      }, 4000);
-    } finally {
-      setTimeout(() => {
-        setIsSyncing(false);
-      }, 500);
-    }
+
+      try {
+        const user = await dbSyncService.fetchCurrentUser();
+        if (!active) return;
+        if (user) {
+          setCurrentUser(user);
+          await dbSyncService.pullState(true);
+          refreshBadgesAndStats();
+          setSyncVersion((v) => v + 1);
+          dbSyncService.startAutoRefresh(1000, () => {
+            refreshBadgesAndStats();
+            setSyncVersion((v) => v + 1);
+          });
+        } else {
+          setCurrentUser(null);
+        }
+      } catch (err) {
+        console.error('Auth bootstrap error:', err);
+        setCurrentUser(storageService.getCurrentUser());
+      } finally {
+        if (active) setAuthReady(true);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+      dbSyncService.stopAutoRefresh();
+    };
   }, [refreshBadgesAndStats]);
 
   useEffect(() => {
     refreshBadgesAndStats();
   }, [refreshBadgesAndStats, activeView]);
 
-  // Otomatisasi Sinkronisasi Spreadsheet Real-Time Setiap Detik & Pemuatan Data Global Awal
   useEffect(() => {
-    // Tarik data terbaru dari Google Spreadsheet segera saat aplikasi dibuka di browser manapun
-    gasService.syncAllFromSheets().then(res => {
-      if (res.success) {
-        refreshBadgesAndStats();
-        setSyncVersion(v => v + 1);
-      }
-    }).catch(err => {
-      console.warn('Sync awal tertunda:', err);
-    });
-
-    gasService.startAutoSync(1, (_status) => {
-      refreshBadgesAndStats();
-      setSyncVersion(v => v + 1);
-    });
-
     const handleDataUpdated = () => {
       refreshBadgesAndStats();
-      setSyncVersion(v => v + 1);
+      setSyncVersion((v) => v + 1);
     };
 
     window.addEventListener('sijajul_data_updated', handleDataUpdated);
     window.addEventListener('sijajul_autosync_completed', handleDataUpdated);
-
     return () => {
-      gasService.stopAutoSync();
       window.removeEventListener('sijajul_data_updated', handleDataUpdated);
       window.removeEventListener('sijajul_autosync_completed', handleDataUpdated);
     };
@@ -193,19 +182,36 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleSwitchUser = (user: User) => {
-    storageService.setCurrentUser(user);
-    setCurrentUser(user);
-    refreshBadgesAndStats();
-  };
-
-  const handleLogout = () => {
-    storageService.setCurrentUser(null as any);
+  const handleLogout = async () => {
+    dbSyncService.stopAutoRefresh();
+    storageService.setCurrentUser(null);
+    await logOut();
     setCurrentUser(null);
   };
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center text-slate-600 gap-2.5 text-sm font-semibold">
+        <Loader2 className="w-5 h-5 animate-spin text-teal-700" />
+        <span>Memuat aplikasi...</span>
+      </div>
+    );
+  }
+
   if (!currentUser) {
-    return <LoginView onLoginSuccess={(u) => { setCurrentUser(u); setActiveView('dashboard'); }} />;
+    return (
+      <LoginView
+        onLoginSuccess={(u) => {
+          setCurrentUser(u);
+          setActiveView('dashboard');
+          refreshBadgesAndStats();
+          dbSyncService.startAutoRefresh(1000, () => {
+            refreshBadgesAndStats();
+            setSyncVersion((v) => v + 1);
+          });
+        }}
+      />
+    );
   }
 
   const renderActiveView = () => {
@@ -278,36 +284,10 @@ export default function App() {
         onNavigate={handleNavigate}
         onToggleSidebar={handleToggleSidebar}
         isSidebarCollapsed={isSidebarCollapsed}
-        onOpenSearch={() => setSearchModalOpen(true)}
         onOpenNotifs={() => setNotifDrawerOpen(true)}
         onLogout={handleLogout}
-        onSync={handleSyncData}
-        isSyncing={isSyncing}
         unreadNotifCount={unreadNotifsCount}
       />
-
-      {/* Sync Toast Feedback Banner */}
-      {syncToast && (
-        <div className="fixed top-20 right-4 sm:right-6 z-50 animate-in fade-in slide-in-from-top-4 duration-300 max-w-md">
-          <div className="bg-teal-900 text-white px-4 py-3 rounded-xl shadow-2xl border border-teal-700 flex items-start gap-3">
-            <div className="p-1 bg-teal-800 rounded-lg text-teal-200 mt-0.5 flex-shrink-0">
-              <svg className="w-5 h-5 animate-pulse" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-              </svg>
-            </div>
-            <div className="flex-1">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-teal-200">Database Tersinkron</h4>
-              <p className="text-xs text-slate-100 mt-0.5 leading-relaxed">{syncToast.message}</p>
-            </div>
-            <button
-              onClick={() => setSyncToast(null)}
-              className="text-teal-300 hover:text-white text-sm p-1"
-            >
-              ✕
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Floating Reopen Menu Tab (when desktop sidebar is hidden) */}
       {isSidebarCollapsed && (
@@ -323,7 +303,6 @@ export default function App() {
 
       {/* Main App Layout */}
       <div className="flex-1 flex pt-16 pb-20 md:pb-8">
-        {/* Sidebar Navigation */}
         <Sidebar
           activeView={activeView}
           onNavigate={handleNavigate}
@@ -337,13 +316,15 @@ export default function App() {
           pendingReceivingCount={pendingReceivingCount}
         />
 
-        {/* Dynamic Content Area - Full screen width when sidebar is collapsed/hidden */}
-        <main className={`flex-1 min-w-0 p-4 sm:p-6 lg:p-8 transition-all duration-200 ${isSidebarCollapsed ? 'w-full max-w-none px-4 sm:px-8 lg:px-10' : 'max-w-7xl mx-auto w-full'}`}>
+        <main
+          className={`flex-1 min-w-0 p-4 sm:p-6 lg:p-8 transition-all duration-200 ${
+            isSidebarCollapsed ? 'w-full max-w-none px-4 sm:px-8 lg:px-10' : 'max-w-7xl mx-auto w-full'
+          }`}
+        >
           {renderActiveView()}
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation */}
       <MobileNav
         activeView={activeView}
         onNavigate={handleNavigate}
@@ -351,7 +332,6 @@ export default function App() {
         pendingApprovalCount={pendingApprovalCount}
       />
 
-      {/* Notification Drawer Modal */}
       <NotificationDrawer
         isOpen={notifDrawerOpen}
         onClose={() => setNotifDrawerOpen(false)}
@@ -359,17 +339,14 @@ export default function App() {
         onMarkAllRead={refreshBadgesAndStats}
       />
 
-      {/* Global Search Dialog Modal */}
       <GlobalSearchModal
         isOpen={searchModalOpen}
         onClose={() => setSearchModalOpen(false)}
         onNavigate={handleNavigate}
       />
 
-      {/* Floating Chatbot Cek Stok Icon (Melayang) */}
       <FloatingRobotButton onClick={() => setBotModalOpen(true)} />
 
-      {/* WhatsApp Stock Robot Modal */}
       <WhatsappBotModal
         isOpen={botModalOpen}
         onClose={() => setBotModalOpen(false)}

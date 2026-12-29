@@ -22,6 +22,16 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
   }, []);
 
   const handleExportExcel = () => {
+    const columns = [
+      'No',
+      'Timestamp',
+      'Nama Petugas',
+      'Role',
+      'Aksi',
+      'Modul',
+      'Rincian Detail',
+      'Device / Browser',
+    ];
     const formatted = logs.map((l, idx) => ({
       'No': idx + 1,
       'Timestamp': l.timestamp,
@@ -30,9 +40,15 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
       'Aksi': l.action,
       'Modul': l.module,
       'Rincian Detail': l.details,
-      'Device / Browser': l.deviceInfo || 'Chrome Web / Android PWA'
+      'Device / Browser': l.deviceInfo || 'Chrome Web / Android PWA',
     }));
-    ExcelService.exportToExcel(formatted, 'Audit_Log_SiGudang_KSS', 'Audit Log');
+    ExcelService.exportToExcel(
+      formatted,
+      'Audit_Log_SiGudang_KSS',
+      'Audit Log',
+      columns,
+      'LOG AKTIVITAS & AUDIT - SI JAJUL PUSKESMAS KEPULAUAN SERIBU SELATAN'
+    );
   };
 
   const filteredLogs = logs.filter(l => {

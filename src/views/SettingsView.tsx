@@ -4,13 +4,16 @@ import {
   CheckCircle2, AlertCircle, Copy, Check, Download, Upload, RotateCcw, 
   FileCode2, MessageSquare, Send, Bot, 
   Sparkles, Image as ImageIcon, Trash2, Eye, ShieldCheck, 
-  Layers, Rocket, Server, Globe, ExternalLink, Link2
+  Layers, Rocket, Server, Globe, ExternalLink, Link2, Database
 } from 'lucide-react';
 import { storageService } from '../services/storageService';
-import { gasService, generateGoogleAppsScriptCode } from '../services/gasService';
+import { gasService } from '../services/gasService';
+import { dbSyncService } from '../services/dbSyncService';
 import { WhatsappBotService } from '../services/whatsappBotService';
 import { User, GasConfig, WhatsappConfig, AppLogoConfig, BotChatMessage } from '../types';
 import { KopSurat } from '../components/common/KopSurat';
+import { SupabaseSqlEditorTab } from '../components/settings/SupabaseSqlEditorTab';
+import { GOOGLE_APPS_SCRIPT_CODE } from '../data/gasCode';
 import { 
   DEFAULT_DRIVE_ASSET_ID, 
   getGoogleDriveThumbnailUrl,
@@ -27,7 +30,7 @@ interface SettingsViewProps {
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _currentUser, onRefreshAll }) => {
-  const [activeTab, setActiveTab] = useState<'GAS_CONFIG' | 'LOGO_CONFIG' | 'WHATSAPP_BOT' | 'SCRIPT_CODE' | 'HOSTINGER_DEPLOY' | 'BACKUP'>('GAS_CONFIG');
+  const [activeTab, setActiveTab] = useState<'GAS_CONFIG' | 'LOGO_CONFIG' | 'WHATSAPP_BOT' | 'SCRIPT_CODE' | 'HOSTINGER_DEPLOY' | 'SQL_EDITOR' | 'BACKUP'>('GAS_CONFIG');
   
   // Feedback Banner / Toast State
   const [actionFeedback, setActionFeedback] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
@@ -712,20 +715,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
     reader.readAsText(file);
   };
 
-  const handleResetData = () => {
-    storageService.resetToInitialData();
-    onRefreshAll();
-    setWaConfig(storageService.getWhatsappConfig());
-    setLogoConfig(storageService.getLogoConfig());
-    setGasConfig(gasService.getConfig());
-    setActionFeedback({
-      message: 'Data sistem telah direset ke setelan awal Puskesmas Kepulauan Seribu Selatan.',
-      type: 'info'
-    });
-    setTimeout(() => setActionFeedback(null), 4000);
+  const handleResetData = async () => {
+    setIsClearingDemo(true);
+    try {
+      const res = await dbSyncService.resetDatabaseEmpty();
+      onRefreshAll();
+      setWaConfig(storageService.getWhatsappConfig());
+      setLogoConfig(storageService.getLogoConfig());
+      setActionFeedback({
+        message: res.message,
+        type: res.success ? 'success' : 'error',
+      });
+    } catch (err: any) {
+      setActionFeedback({
+        message: err?.message || 'Gagal mengosongkan database.',
+        type: 'error',
+      });
+    } finally {
+      setIsClearingDemo(false);
+      setTimeout(() => setActionFeedback(null), 5000);
+    }
   };
 
-  const googleAppsScriptCode = generateGoogleAppsScriptCode(gasConfig.spreadsheetId);
+  const googleAppsScriptCode = GOOGLE_APPS_SCRIPT_CODE;
 
   const handleDownloadCodeGs = () => {
     const blob = new Blob([googleAppsScriptCode], { type: 'text/plain;charset=utf-8' });
@@ -741,18 +753,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
 
   const handleTriggerRemoteSetup = async () => {
     if (!gasConfig.webAppUrl) {
-      alert('Silakan simpan URL Web App Google Apps Script terlebih dahulu pada tab "Google Apps Script & Spreadsheet".');
+      setActionFeedback({
+        message: 'Silakan simpan URL Web App Google Apps Script terlebih dahulu pada tab "Google Spreadsheet & GAS".',
+        type: 'error'
+      });
       setActiveTab('GAS_CONFIG');
       return;
     }
     setTesting(true);
     const res = await gasService.triggerRemoteDatabaseSetup(gasConfig.webAppUrl);
     setTesting(false);
-    if (res.success) {
-      alert(res.message);
-    } else {
-      alert(`Pemberitahuan: ${res.message}\n\nTip: Anda juga dapat menjalankan fungsi setupDatabase langsung di dalam menu Google Spreadsheet (📦 SI-GUDANG KSS > ⚡ 1. Setup & Inisialisasi Database Lengkap).`);
-    }
+    setActionFeedback({
+      message: res.success
+        ? res.message
+        : `${res.message} — Anda juga dapat menjalankan fungsi setupDatabase langsung di menu Google Spreadsheet (SI JAJUL > 1. Setup & Inisialisasi Database).`,
+      type: res.success ? 'success' : 'error'
+    });
   };
 
   return (
@@ -761,91 +777,99 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
       <div>
         <h1 className="text-xl sm:text-2xl font-black text-slate-800 tracking-tight flex items-center gap-2">
           <Settings className="w-6 h-6 text-teal-800" />
-          Pengaturan Sistem & Integrasi
+          Pengaturan Sistem
         </h1>
         <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-          Konfigurasi API WhatsApp & Robot Chat Cek Stok, Upload Logo Instansi Resmi, Sinkronisasi Google Sheets, dan Cadangan Database.
+          Konfigurasi database Google Spreadsheet &amp; Google Apps Script, kode Code.gs, logo kop surat resmi, WhatsApp bot, deployment, serta pencadangan data.
         </p>
       </div>
 
       {/* Tabs */}
       <div className="flex border-b border-slate-200 gap-2 overflow-x-auto pb-px">
         <button
+          id="tab-gas-config"
           onClick={() => setActiveTab('GAS_CONFIG')}
-          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors ${
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors cursor-pointer ${
             activeTab === 'GAS_CONFIG'
-              ? 'border-teal-800 text-teal-900 bg-teal-50/50 rounded-t-xl'
+              ? 'border-teal-800 text-teal-900 bg-teal-50/60 rounded-t-xl'
               : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
           }`}
         >
           <Cloud className="w-4 h-4 text-teal-700" />
-          Konfigurasi Spreadsheet &amp; Drive
+          Google Spreadsheet &amp; GAS
+        </button>
+
+        <button
+          id="tab-script-code"
+          onClick={() => setActiveTab('SCRIPT_CODE')}
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors cursor-pointer ${
+            activeTab === 'SCRIPT_CODE'
+              ? 'border-emerald-700 text-emerald-900 bg-emerald-50/60 rounded-t-xl'
+              : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
+          }`}
+        >
+          <FileCode2 className="w-4 h-4 text-emerald-700" />
+          Kode Script (Code.gs)
         </button>
 
         <button
           onClick={() => setActiveTab('LOGO_CONFIG')}
-          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors ${
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors cursor-pointer ${
             activeTab === 'LOGO_CONFIG'
               ? 'border-teal-800 text-teal-900 bg-teal-50/50 rounded-t-xl'
               : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
           }`}
         >
           <ImageIcon className="w-4 h-4 text-teal-700" />
-          Upload Logo &amp; Kop Surat Resmi
+          Logo &amp; Kop Surat Resmi
         </button>
 
         <button
           onClick={() => setActiveTab('WHATSAPP_BOT')}
-          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors ${
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors cursor-pointer ${
             activeTab === 'WHATSAPP_BOT'
               ? 'border-emerald-600 text-emerald-800 bg-emerald-50/50 rounded-t-xl'
               : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
           }`}
         >
           <MessageSquare className="w-4 h-4 text-emerald-600" />
-          API WhatsApp &amp; Robot Cek Stok
-          <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] rounded-full font-extrabold">
-            Bot AI
-          </span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('SCRIPT_CODE')}
-          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors ${
-            activeTab === 'SCRIPT_CODE'
-              ? 'border-teal-800 text-teal-900 bg-teal-50/50 rounded-t-xl'
-              : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
-          }`}
-        >
-          <FileCode2 className="w-4 h-4 text-teal-700" />
-          Script Backend Code.gs
+          API WhatsApp &amp; Bot Cek Stok
         </button>
 
         <button
           onClick={() => setActiveTab('HOSTINGER_DEPLOY')}
-          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors ${
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors cursor-pointer ${
             activeTab === 'HOSTINGER_DEPLOY'
-              ? 'border-blue-700 text-blue-900 bg-blue-50/50 rounded-t-xl'
+              ? 'border-indigo-700 text-indigo-900 bg-indigo-50/50 rounded-t-xl'
               : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
           }`}
         >
-          <Rocket className="w-4 h-4 text-blue-600" />
-          Deploy Hostinger &amp; GitHub
-          <span className="px-1.5 py-0.5 bg-blue-100 text-blue-800 text-[10px] rounded-full font-extrabold">
-            Auto-Deploy
-          </span>
+          <Rocket className="w-4 h-4 text-indigo-600" />
+          Deploy Hostinger
+        </button>
+
+        <button
+          onClick={() => setActiveTab('SQL_EDITOR')}
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors cursor-pointer ${
+            activeTab === 'SQL_EDITOR'
+              ? 'border-emerald-700 text-emerald-900 bg-emerald-50/50 rounded-t-xl'
+              : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
+          }`}
+        >
+          <Database className="w-4 h-4 text-emerald-700" />
+          SQL Editor &amp; Supabase
         </button>
 
         <button
           onClick={() => setActiveTab('BACKUP')}
-          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors ${
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors cursor-pointer ${
             activeTab === 'BACKUP'
               ? 'border-teal-800 text-teal-900 bg-teal-50/50 rounded-t-xl'
               : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
           }`}
         >
           <RotateCcw className="w-4 h-4 text-teal-700" />
-          Backup & Reset Data
+          Backup &amp; Bersihkan Data
         </button>
       </div>
 
@@ -1817,7 +1841,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
                   className="w-full text-xs bg-slate-50 border border-slate-200 rounded-xl p-3 font-mono text-slate-800 focus:bg-white focus:ring-2 focus:ring-teal-700 focus:outline-none transition-all shadow-2xs"
                 />
                 <p className="text-[11px] text-slate-400 mt-1">
-                  Seluruh foto dokumentasi makanan yang diambil oleh pramusaji/PJLP saat penyajian ke pasien akan otomatis masuk ke folder Google Drive ini.
+                  Folder Google Drive ini digunakan untuk menyimpan aset logo kop surat resmi SI JAJUL yang tampil di semua browser.
                 </p>
               </div>
 
@@ -1836,7 +1860,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
                     </span>
                   </div>
                   <p className="text-xs text-slate-600 mt-2 leading-relaxed">
-                    Kedua logo ini akan otomatis dicetak pada Kop Surat Berita Acara Serah Terima (BAST - GIZI), Bukti Penyerahan Pasien (BPM - GIZI), dan Rekap Tagihan. Anda dapat memasukkan link URL langsung atau link Google Drive asset (contoh: drive.google.com/file/d/ID/view).
+                    Kedua logo ini otomatis dicetak pada Kop Surat BAST, SBBK, Kartu Stok, dan seluruh laporan resmi SI JAJUL. Anda dapat memasukkan link URL langsung atau link Google Drive asset.
                   </p>
                 </div>
 
@@ -2008,7 +2032,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
                   </h3>
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Inisialisasi seluruh tabel database (MealOrders, Patients, Users, Menus, DietTypes, Providers, AuditLogs, AppSettings) langsung di spreadsheet Anda secara otomatis tanpa perlu setup manual.
+                  Inisialisasi seluruh 16 sheet database SI JAJUL (<code className="font-mono text-[11px]">MASTER_GUDANG, MASTER_KATEGORI, MASTER_BARANG, STOK_GUDANG, PENGGUNA_SISTEM, PERMINTAAN_BARANG, DROPPING_BARANG, TRANSAKSI_STOK, DOKUMEN_BAST, DOKUMEN_SBBK, MUTASI_BARANG, STOK_OPNAME, USULAN_BARANG, LOG_AKTIVITAS, NOTIFIKASI, CONFIG_SISTEM</code>) lengkap dengan judul kolom otomatis.
                 </p>
                 <button
                   type="button"
@@ -2018,7 +2042,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${testing ? 'animate-spin' : ''}`} />
                   <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                  <span>⚡ Setup Database Google Sheets Sekarang</span>
+                  <span>Setup Database Google Sheets Sekarang</span>
                 </button>
               </div>
 
@@ -2027,10 +2051,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
                 <div className="flex items-center justify-between text-xs py-2 px-1 text-slate-700">
                   <div className="flex items-center gap-2">
                     <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                    <span className="font-semibold">Auto-Refresh &amp; Sinkronisasi (Setiap 3 Detik):</span>
+                    <span className="font-semibold">Auto-Refresh &amp; Sinkronisasi Latar Belakang:</span>
                   </div>
                   <span className="px-3 py-1 bg-emerald-100 text-emerald-800 font-bold rounded-full text-xs">
-                    ✓ Aktif (Setiap 3 Detik)
+                    Aktif (Setiap 1 Detik)
                   </span>
                 </div>
 
@@ -2038,10 +2062,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 mt-0.5 flex-shrink-0" />
                   <div>
                     <span className="font-extrabold text-emerald-950">
-                      Auto-Sync Realtime Aktif: Setiap Tambah Pasien &amp; Order Langsung Tersimpan
+                      Konfigurasi Tersimpan Global di Semua Browser
                     </span>
                     <p className="text-emerald-800 mt-0.5">
-                      Seluruh mutasi stok, penerimaan barang, permohonan dropping, serta perubahan pengaturan logo otomatis tersimpan permanen ke Google Spreadsheet dan dapat diakses dari browser mana pun tanpa mengulang pengaturan.
+                      URL Web App GAS, ID Spreadsheet, ID Folder Drive, serta Logo Kop Surat disimpan sekali dan langsung digunakan di semua perangkat &amp; browser.
                     </p>
                   </div>
                 </div>
@@ -2102,7 +2126,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
                   </span>
                 </div>
                 <p className="text-xs sm:text-sm text-slate-500 mt-1">
-                  Skrip otomatis untuk membuat 12 sheet database Google Spreadsheet, format warna Puskesmas, data awal 5 pulau, serta API sinkronisasi.
+                  Skrip otomatis v3.0 untuk membuat 16 sheet database Google Spreadsheet lengkap dengan judul kolom, format warna Puskesmas, API sinkronisasi dua arah, serta unggah logo Google Drive.
                 </p>
               </div>
 
@@ -2435,6 +2459,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
         </div>
       )}
 
+      {/* TAB: SQL EDITOR & SUPABASE */}
+      {activeTab === 'SQL_EDITOR' && (
+        <SupabaseSqlEditorTab />
+      )}
+
       {/* TAB 5: BACKUP & RESTORE */}
       {activeTab === 'BACKUP' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -2489,20 +2518,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
                 <RotateCcw className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-base font-extrabold text-rose-900">Reset Database ke Data Awal Standar</h3>
-                <p className="text-xs text-rose-700">Kembalikan seluruh data sistem ke kondisi awal bawaan Puskesmas Kepulauan Seribu Selatan</p>
+                <h3 className="text-base font-extrabold text-rose-900">Kosongkan Seluruh Data Aplikasi</h3>
+                <p className="text-xs text-rose-700">Hapus seluruh data barang, stok, gudang, dan transaksi agar database siap diisi data real</p>
               </div>
             </div>
 
             <p className="text-xs text-rose-800">
-              Tindakan ini akan menghapus transaksi baru dan mengembalikan daftar 5 gudang pulau, barang medis/non-medis, dan akun bawaan standar.
+              Tindakan ini hanya tersedia untuk Administrator. Akun Administrator Anda serta pengaturan Logo Kop Surat tetap dipertahankan.
             </p>
 
             <button
               onClick={handleResetData}
-              className="px-4 py-2 bg-rose-700 hover:bg-rose-800 text-white rounded-xl text-xs font-bold transition-colors shadow-xs"
+              disabled={isClearingDemo}
+              className="px-4 py-2 bg-rose-700 hover:bg-rose-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold transition-colors shadow-xs cursor-pointer"
             >
-              Reset Total Database
+              {isClearingDemo ? 'Membersihkan...' : 'Kosongkan Database'}
             </button>
           </div>
         </div>

@@ -134,7 +134,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'master_kategori', label: 'Master Kategori', icon: Layers, roles: ['ADMIN'] },
         { id: 'master_gudang', label: 'Master Gudang', icon: Building2, roles: ['ADMIN', 'PIC_GUDANG_BESAR', 'PIC_SUB_GUDANG'] },
         { id: 'master_pegawai', label: 'Manajemen Pengguna & Akun', icon: Users, roles: ['ADMIN'] },
-        { id: 'pengaturan', label: 'Pengaturan & GAS Sync', icon: Settings, roles: ['ADMIN'] },
+        { id: 'pengaturan', label: 'Pengaturan Sistem', icon: Settings, roles: ['ADMIN'] },
         { id: 'audit_log', label: 'Log Aktivitas', icon: History, roles: ['ADMIN'] },
       ]
     }

@@ -111,15 +111,79 @@ class StorageService {
     }
   }
 
+  private suppressSyncEvent = false;
+
+  hydrateFromServer(state: Partial<{
+    users: User[];
+    warehouses: Warehouse[];
+    categories: Category[];
+    items: Item[];
+    stocks: WarehouseStock[];
+    requests: ItemRequest[];
+    droppings: Dropping[];
+    transactions: StockTransaction[];
+    bastDocs: BastDocument[];
+    sbbkDocs: SbbkDocument[];
+    mutations: InterWarehouseMutation[];
+    opnames: StockOpname[];
+    proposals: ItemProposal[];
+    activityLogs: ActivityLog[];
+    notifications: AppNotification[];
+    numberConfig: NumberFormatConfig | null;
+    whatsappConfig: WhatsappConfig | null;
+    logoConfig: AppLogoConfig | null;
+    sheetsConfig: GoogleSheetsConfig | null;
+  }>): void {
+    this.suppressSyncEvent = true;
+    try {
+      if (Array.isArray(state.users)) this.setItem(STORAGE_KEYS.USERS, state.users);
+      if (Array.isArray(state.warehouses)) this.setItem(STORAGE_KEYS.WAREHOUSES, state.warehouses);
+      if (Array.isArray(state.categories)) this.setItem(STORAGE_KEYS.CATEGORIES, state.categories);
+      if (Array.isArray(state.items)) this.setItem(STORAGE_KEYS.ITEMS, state.items);
+      if (Array.isArray(state.stocks)) this.setItem(STORAGE_KEYS.STOCKS, state.stocks);
+      if (Array.isArray(state.requests)) this.setItem(STORAGE_KEYS.REQUESTS, state.requests);
+      if (Array.isArray(state.droppings)) this.setItem(STORAGE_KEYS.DROPPINGS, state.droppings);
+      if (Array.isArray(state.transactions)) this.setItem(STORAGE_KEYS.TRANSACTIONS, state.transactions);
+      if (Array.isArray(state.bastDocs)) this.setItem(STORAGE_KEYS.BAST_DOCS, state.bastDocs);
+      if (Array.isArray(state.sbbkDocs)) this.setItem(STORAGE_KEYS.SBBK_DOCS, state.sbbkDocs);
+      if (Array.isArray(state.mutations)) this.setItem(STORAGE_KEYS.MUTATIONS, state.mutations);
+      if (Array.isArray(state.opnames)) this.setItem(STORAGE_KEYS.OPNAMES, state.opnames);
+      if (Array.isArray(state.proposals)) this.setItem(STORAGE_KEYS.PROPOSALS, state.proposals);
+      if (Array.isArray(state.activityLogs)) this.setItem(STORAGE_KEYS.ACTIVITY_LOGS, state.activityLogs);
+      if (Array.isArray(state.notifications)) this.setItem(STORAGE_KEYS.NOTIFICATIONS, state.notifications);
+      if (state.numberConfig && typeof state.numberConfig === 'object') {
+        this.setItem(STORAGE_KEYS.NUMBER_CONFIG, state.numberConfig);
+      }
+      if (state.whatsappConfig && typeof state.whatsappConfig === 'object') {
+        this.setItem(STORAGE_KEYS.WHATSAPP_CONFIG, state.whatsappConfig);
+      }
+      if (state.logoConfig && typeof state.logoConfig === 'object') {
+        this.setItem(STORAGE_KEYS.LOGO_CONFIG, state.logoConfig);
+      }
+      if (state.sheetsConfig && typeof state.sheetsConfig === 'object') {
+        this.setItem(STORAGE_KEYS.SHEETS_CONFIG, state.sheetsConfig);
+      }
+      this.setItem('sijajul_last_sync_time', new Date().toISOString());
+    } finally {
+      this.suppressSyncEvent = false;
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sijajul_data_updated', { detail: { source: 'server' } }));
+    }
+  }
+
   private setItem<T>(key: string, value: T): void {
     try {
       localStorage.setItem(key, JSON.stringify(value));
-      if (typeof window !== 'undefined' && key.startsWith('sijajul_')) {
+      if (!this.suppressSyncEvent && typeof window !== 'undefined' && key.startsWith('sijajul_')) {
         const mutatingKeys = [
           STORAGE_KEYS.ITEMS, STORAGE_KEYS.STOCKS, STORAGE_KEYS.REQUESTS,
           STORAGE_KEYS.DROPPINGS, STORAGE_KEYS.TRANSACTIONS, STORAGE_KEYS.PROPOSALS,
           STORAGE_KEYS.BAST_DOCS, STORAGE_KEYS.SBBK_DOCS, STORAGE_KEYS.USERS,
-          STORAGE_KEYS.WAREHOUSES, STORAGE_KEYS.CATEGORIES
+          STORAGE_KEYS.WAREHOUSES, STORAGE_KEYS.CATEGORIES, STORAGE_KEYS.MUTATIONS,
+          STORAGE_KEYS.OPNAMES, STORAGE_KEYS.ACTIVITY_LOGS, STORAGE_KEYS.NOTIFICATIONS,
+          STORAGE_KEYS.NUMBER_CONFIG, STORAGE_KEYS.WHATSAPP_CONFIG, STORAGE_KEYS.LOGO_CONFIG,
+          STORAGE_KEYS.SHEETS_CONFIG
         ];
         if (mutatingKeys.includes(key)) {
           setTimeout(() => {
@@ -151,114 +215,23 @@ class StorageService {
   }
 
   getUsers(): User[] {
-    // Pastikan cache akun mock lama di lokal browser dihapus secara bersih
-    if (typeof window !== 'undefined') {
-      try {
-        if (localStorage.getItem('sijajul_users_purged_demo_accounts_v12') !== 'true') {
-          localStorage.removeItem(STORAGE_KEYS.USERS);
-          localStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
-          localStorage.setItem('sijajul_users_purged_demo_accounts_v12', 'true');
-        }
-      } catch {}
-    }
-
     const rawUsers = this.getItem<User[]>(STORAGE_KEYS.USERS, []);
+    if (!Array.isArray(rawUsers)) return [];
     const seenIds = new Set<string>();
-    const seenNips = new Set<string>();
-    const seenUsernames = new Set<string>();
     const uniqueUsers: User[] = [];
-    let needsSave = false;
-
-    // Helper to format clean ID (e.g. USR-001)
-    const formatCleanId = (rawId: any, fallbackSeq: number): string => {
-      const trimmed = String(rawId || '').trim().toUpperCase();
-      if (/^USR-\d+$/.test(trimmed)) return trimmed;
-      return `USR-${String(fallbackSeq).padStart(3, '0')}`;
-    };
-
-    // Process candidate users from storage, deduplicating strictly by ID, NIP, and username, and FILTERING OUT DEMO ACCOUNTS
-    const rawCandidates = Array.isArray(rawUsers) && rawUsers.length > 0 ? rawUsers : INITIAL_USERS;
-    const candidates = rawCandidates.filter(u => !isDemoUser(u));
-
-    candidates.forEach((u, idx) => {
-      if (!u) return;
-      let cleanId = formatCleanId(u.id, idx + 1);
-      const cleanNip = String(u.nip || '').trim();
-      const cleanUsername = String(u.username || (u.nip ? u.nip : u.nama.toLowerCase().replace(/\s+/g, '_').slice(0, 15))).trim().toLowerCase();
-
-      // Check for duplicates
-      const idTaken = seenIds.has(cleanId);
-      const nipTaken = cleanNip ? seenNips.has(cleanNip) : false;
-      const usernameTaken = cleanUsername ? seenUsernames.has(cleanUsername) : false;
-
-      if (idTaken || nipTaken || usernameTaken) {
-        if (idTaken && !nipTaken && !usernameTaken) {
-          // Different person but ID collided: allocate next free unique sequence ID
-          let seq = 1;
-          while (seenIds.has(`USR-${String(seq).padStart(3, '0')}`)) {
-            seq++;
-          }
-          cleanId = `USR-${String(seq).padStart(3, '0')}`;
-          needsSave = true;
-        } else {
-          // Same person already in list: merge details into existing user
-          const existing = uniqueUsers.find(ex => 
-            ex.id === cleanId || 
-            (cleanNip && ex.nip && String(ex.nip).trim() === cleanNip) ||
-            (cleanUsername && ex.username && String(ex.username).trim().toLowerCase() === cleanUsername)
-          );
-          if (existing) {
-            existing.password = existing.password || u.password || '123456';
-            existing.telepon = existing.telepon || u.telepon || (u as any).noHp || existing.noHp;
-            existing.noHp = existing.noHp || (u as any).noHp || u.telepon || existing.telepon;
-            if (u.tempatTugas && !existing.tempatTugas) existing.tempatTugas = u.tempatTugas;
-            if (u.gudangId && !existing.gudangId) existing.gudangId = u.gudangId;
-          }
-          needsSave = true;
-          return;
-        }
-      }
-
+    for (const u of rawUsers) {
+      if (!u || isDemoUser(u)) continue;
+      const cleanId = String(u.id || '').trim();
+      if (!cleanId || seenIds.has(cleanId)) continue;
       seenIds.add(cleanId);
-      if (cleanNip) seenNips.add(cleanNip);
-      if (cleanUsername) seenUsernames.add(cleanUsername);
-
       uniqueUsers.push({
         ...u,
         id: cleanId,
-        password: u.password || '123456',
-        username: cleanUsername,
         telepon: u.telepon || (u as any).noHp || '',
-        noHp: (u as any).noHp || u.telepon || ''
+        noHp: (u as any).noHp || u.telepon || '',
       });
-    });
-
-    // 3. Absolute final verification: every item strictly unique by ID
-    const finalSet = new Set<string>();
-    const finalUsers: User[] = [];
-    uniqueUsers.forEach(u => {
-      let finalId = formatCleanId(u.id, finalUsers.length + 1);
-      if (finalSet.has(finalId)) {
-        let seq = 1;
-        while (finalSet.has(`USR-${String(seq).padStart(3, '0')}`)) {
-          seq++;
-        }
-        finalId = `USR-${String(seq).padStart(3, '0')}`;
-        needsSave = true;
-      }
-      finalSet.add(finalId);
-      finalUsers.push({
-        ...u,
-        id: finalId
-      });
-    });
-
-    if (needsSave || finalUsers.length !== rawUsers.length) {
-      setTimeout(() => {
-        this.setItem(STORAGE_KEYS.USERS, finalUsers);
-      }, 0);
     }
-    return finalUsers;
+    return uniqueUsers;
   }
 
   saveUsers(users: User[]): void {
@@ -283,7 +256,6 @@ class StorageService {
       uniqueUsers.push({
         ...u,
         id: cleanId,
-        password: u.password || '123456',
         username: cleanUsername,
         telepon: u.telepon || (u as any).noHp || '',
         noHp: (u as any).noHp || u.telepon || ''
@@ -296,9 +268,9 @@ class StorageService {
   saveUser(user: User, adminName?: string): void {
     const users = this.getUsers();
     const idx = users.findIndex(u => u.id === user.id);
+    const { password: _ignoredPassword, ...safeUser } = user as User & { password?: string };
     const sanitizedUser: User = {
-      ...user,
-      password: user.password || '123456',
+      ...safeUser,
       username: user.username?.trim().toLowerCase() || (user.nip ? user.nip : user.nama.toLowerCase().replace(/\s+/g, '_').slice(0, 15))
     };
 
@@ -325,14 +297,15 @@ class StorageService {
     );
   }
 
-  resetUserPassword(userId: string, defaultPassword = '123456', adminName?: string): { success: boolean; message: string; user?: User } {
+  resetUserPassword(userId: string, _defaultPassword = '', adminName?: string): { success: boolean; message: string; user?: User } {
     const users = this.getUsers();
     const idx = users.findIndex(u => u.id === userId);
     if (idx === -1) {
       return { success: false, message: 'User tidak ditemukan' };
     }
 
-    const user = { ...users[idx], password: defaultPassword };
+    const user = { ...users[idx], hasPassword: true };
+    delete (user as User & { password?: string }).password;
     users[idx] = user;
     this.saveUsers(users);
 
@@ -344,14 +317,14 @@ class StorageService {
     this.recordAuditLog(
       'RESET_PASSWORD', 
       'AUTH', 
-      `Super Admin mereset password akun ${user.nama} (${user.username}) menjadi default: ${defaultPassword}`,
+      `Super Admin mereset password akun ${user.nama} (${user.username})`,
       adminName || current?.nama || 'Super Admin',
       current?.role || 'ADMIN'
     );
 
     return { 
       success: true, 
-      message: `Password akun ${user.nama} (${user.username}) berhasil direset ke default: ${defaultPassword}`,
+      message: `Password akun ${user.nama} (${user.username}) berhasil diperbarui`,
       user 
     };
   }
@@ -413,8 +386,10 @@ class StorageService {
       let tempatTugas = '';
       let roleRaw = '';
       let username = '';
+      let passwordRaw = '';
       let statusRaw = '';
       let noHp = '';
+      let email = '';
 
       if (Array.isArray(row)) {
         id = (row[0] || '').toString().trim();
@@ -425,8 +400,15 @@ class StorageService {
         tempatTugas = (row[5] || '').toString().trim();
         roleRaw = (row[6] || '').toString().trim();
         username = (row[7] || '').toString().trim();
-        statusRaw = (row[8] || '').toString().trim();
-        noHp = (row[9] || '').toString().trim();
+        if (row.length >= 11) {
+          passwordRaw = (row[8] || '').toString().trim();
+          statusRaw = (row[9] || '').toString().trim();
+          noHp = (row[10] || '').toString().trim();
+          email = (row[11] || '').toString().trim();
+        } else {
+          statusRaw = (row[8] || '').toString().trim();
+          noHp = (row[9] || '').toString().trim();
+        }
       } else if (typeof row === 'object' && row !== null) {
         id = (row['ID User'] || row['id'] || row['ID'] || '').toString().trim();
         nip = (row['NIP'] || row['nip'] || '').toString().trim();
@@ -436,19 +418,13 @@ class StorageService {
         tempatTugas = (row['Gudang Penugasan'] || row['Tempat Tugas'] || row['tempatTugas'] || row['Lokasi'] || '').toString().trim();
         roleRaw = (row['Hak Akses (Role)'] || row['Role'] || row['role'] || row['HAK AKSES'] || '').toString().trim();
         username = (row['Username'] || row['username'] || '').toString().trim();
+        passwordRaw = (row['Password'] || row['password'] || row['Kata Sandi'] || '').toString().trim();
         statusRaw = (row['Status Akun'] || row['Status'] || row['status'] || row['statusAktif'] || '').toString().trim();
         noHp = (row['No WhatsApp'] || row['No HP'] || row['telepon'] || row['noHp'] || row['Kontak'] || '').toString().trim();
+        email = (row['Email'] || row['email'] || '').toString().trim();
       }
 
       if (!nama && !username && !nip) return; // Skip empty row
-
-      // Abaikan dan lewati sepenuhnya jika terdeteksi akun demo
-      const checkNama = nama.toLowerCase();
-      const checkUser = username.toLowerCase();
-      const checkNip = nip.trim();
-      if (checkNama.includes('zulkarnain') || checkNama.includes('dr. ahmad') || checkNama.includes('demo') || checkUser === 'demo' || checkNip === '197805122005011003') {
-        return;
-      }
 
       // Normalize Role
       let role: Role = 'PEGAWAI';
@@ -463,10 +439,20 @@ class StorageService {
         role = 'PEGAWAI';
       }
 
-      // Map Tempat Tugas to Warehouse
-      let gudangId = 'GUD-001';
+      // Map Tempat Tugas to Warehouse (fallback to first warehouse or empty)
+      let gudangId = '';
       const ttLower = (tempatTugas || unitKerja || '').toLowerCase();
-      if (ttLower.includes('tidung')) {
+      const matchedWh = warehouses.find(w =>
+        ttLower && (
+          w.namaGudang.toLowerCase().includes(ttLower) ||
+          ttLower.includes(w.namaGudang.toLowerCase()) ||
+          (w.lokasiPulau && ttLower.includes(w.lokasiPulau.toLowerCase())) ||
+          w.id.toLowerCase() === ttLower
+        )
+      );
+      if (matchedWh) {
+        gudangId = matchedWh.id;
+      } else if (ttLower.includes('tidung')) {
         gudangId = 'GUD-002';
       } else if (ttLower.includes('pari')) {
         gudangId = 'GUD-003';
@@ -475,18 +461,17 @@ class StorageService {
       } else if (ttLower.includes('payung')) {
         gudangId = 'GUD-005';
       } else {
-        gudangId = 'GUD-001';
+        gudangId = warehouses[0]?.id || 'GUD-001';
       }
 
-      // Find Warehouse name
       const wh = warehouses.find(w => w.id === gudangId);
-      const gudangNama = wh ? wh.namaGudang : 'Gudang Puskesmas Kepulauan Seribu Selatan';
+      const gudangNama = wh ? wh.namaGudang : (tempatTugas || 'Puskesmas Kepulauan Seribu Selatan');
 
       // Auto-generate clean username if missing
-      let cleanUsername = username.toLowerCase().replace(/[^a-z0-9_]/g, '');
+      let cleanUsername = username.toLowerCase().replace(/[^a-z0-9_.-]/g, '');
       if (!cleanUsername) {
         if (nip && nip.length >= 4) {
-          cleanUsername = nip;
+          cleanUsername = nip.replace(/[^a-z0-9]/gi, '');
         } else {
           cleanUsername = (nama || 'pegawai').toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').slice(0, 15);
         }
@@ -504,27 +489,29 @@ class StorageService {
       );
 
       if (existingIdx >= 0) {
-        // Update existing user without changing id
-        existingUsers[existingIdx] = {
+        const updated: User = {
           ...existingUsers[existingIdx],
-          id: existingUsers[existingIdx].id.toUpperCase(), // Strictly preserve existing ID
+          id: existingUsers[existingIdx].id.toUpperCase(),
           nama: nama || existingUsers[existingIdx].nama,
           nip: nip || existingUsers[existingIdx].nip,
           jabatan: jabatan || existingUsers[existingIdx].jabatan,
           unitKerja: unitKerja || existingUsers[existingIdx].unitKerja,
           tempatTugas: tempatTugas || existingUsers[existingIdx].tempatTugas,
           gudangId: gudangId || existingUsers[existingIdx].gudangId,
-          gudangNama: gudangNama,
+          gudangNama,
           role: role || existingUsers[existingIdx].role,
           username: cleanUsername || existingUsers[existingIdx].username,
-          password: existingUsers[existingIdx].password || '123456',
-          statusAktif: statusAktif,
+          statusAktif,
           telepon: noHp || existingUsers[existingIdx].telepon || existingUsers[existingIdx].noHp,
-          noHp: noHp || existingUsers[existingIdx].noHp
+          noHp: noHp || existingUsers[existingIdx].noHp,
+          email: email || existingUsers[existingIdx].email
         };
+        if (passwordRaw && passwordRaw.length >= 6) {
+          updated.password = passwordRaw;
+        }
+        existingUsers[existingIdx] = updated;
         updatedCount++;
       } else {
-        // Add new with guaranteed non-colliding ID
         let newId = cleanUpperId;
         if (!newId || existingUsers.some(u => u.id.toUpperCase() === newId.toUpperCase())) {
           let seq = 1;
@@ -536,19 +523,20 @@ class StorageService {
 
         const newUser: User = {
           id: newId,
-          nip: nip,
+          nip,
           nama: nama || 'Pegawai Baru',
           jabatan: jabatan || 'Pegawai Puskesmas',
           unitKerja: unitKerja || 'Puskesmas Kepulauan Seribu Selatan',
           tempatTugas: tempatTugas || 'Puskesmas Kepulauan Seribu Selatan',
-          gudangId: gudangId,
-          gudangNama: gudangNama,
-          role: role,
+          gudangId,
+          gudangNama,
+          role,
           username: cleanUsername,
-          password: '123456', // Default password for new users
-          statusAktif: statusAktif,
+          ...(passwordRaw && passwordRaw.length >= 6 ? { password: passwordRaw } : {}),
+          statusAktif,
           telepon: noHp,
-          noHp: noHp
+          noHp,
+          email: email || undefined
         };
         existingUsers.push(newUser);
         importedCount++;
@@ -578,22 +566,7 @@ class StorageService {
 
   getCurrentUser(): User | null {
     const user = this.getItem<User | null>(STORAGE_KEYS.CURRENT_USER, null);
-    const isDemo = (u: any) => {
-      if (!u) return false;
-      const n = String(u.nama || '').toLowerCase();
-      const nip = String(u.nip || '').trim();
-      const un = String(u.username || '').toLowerCase();
-      return n.includes('zulkarnain') || n.includes('demo') || nip === '197805122005011003' || un === 'demo';
-    };
-
-    if (!user || isDemo(user)) {
-      const activeUsers = this.getUsers();
-      const fallback = activeUsers[0] || INITIAL_USERS[0] || null;
-      if (fallback) {
-        this.setItem(STORAGE_KEYS.CURRENT_USER, fallback);
-      }
-      return fallback;
-    }
+    if (!user || isDemoUser(user)) return null;
     return user;
   }
 
@@ -603,19 +576,7 @@ class StorageService {
 
   // Warehouses
   getWarehouses(): Warehouse[] {
-    const list = this.getItem<Warehouse[]>(STORAGE_KEYS.WAREHOUSES, INITIAL_WAREHOUSES);
-    let needsSave = false;
-    INITIAL_WAREHOUSES.forEach(initWh => {
-      const exists = list.some(w => w.id === initWh.id || w.kodeGudang === initWh.kodeGudang || w.namaGudang.toLowerCase() === initWh.namaGudang.toLowerCase());
-      if (!exists) {
-        list.push(initWh);
-        needsSave = true;
-      }
-    });
-    if (needsSave) {
-      this.setItem(STORAGE_KEYS.WAREHOUSES, list);
-    }
-    return list;
+    return this.getItem<Warehouse[]>(STORAGE_KEYS.WAREHOUSES, []);
   }
 
   saveWarehouses(warehouses: Warehouse[]): void {
@@ -714,32 +675,16 @@ class StorageService {
 
   // Items
   getItems(): Item[] {
-    const rawItems = this.getItem<Item[]>(STORAGE_KEYS.ITEMS, INITIAL_ITEMS);
+    const rawItems = this.getItem<Item[]>(STORAGE_KEYS.ITEMS, []);
     const seenIds = new Set<string>();
     const uniqueItems: Item[] = [];
-    let hadDuplicatesOrFiltered = false;
-
     for (const i of (rawItems || [])) {
       if (!i || !i.id) continue;
-      const n = (i.namaBarang || '').toLowerCase();
-      const k = (i.kodeBarang || '').toLowerCase();
-      if (n.includes('paracetamol') || k.includes('pct')) {
-        hadDuplicatesOrFiltered = true;
-        continue;
-      }
-
       if (!seenIds.has(i.id)) {
         seenIds.add(i.id);
         uniqueItems.push(i);
-      } else {
-        hadDuplicatesOrFiltered = true;
       }
     }
-
-    if (hadDuplicatesOrFiltered && rawItems && rawItems.length !== uniqueItems.length) {
-      this.setItem(STORAGE_KEYS.ITEMS, uniqueItems);
-    }
-
     return uniqueItems;
   }
 
@@ -1022,30 +967,17 @@ class StorageService {
 
   // Stocks
   getStocks(): WarehouseStock[] {
-    const rawStocks = this.getItem<WarehouseStock[]>(STORAGE_KEYS.STOCKS, generateInitialStocks());
+    const rawStocks = this.getItem<WarehouseStock[]>(STORAGE_KEYS.STOCKS, []);
     const seenKeys = new Set<string>();
     const uniqueStocks: WarehouseStock[] = [];
-    let hadDuplicatesOrFiltered = false;
-
     for (const s of (rawStocks || [])) {
       if (!s || !s.barangId || !s.gudangId) continue;
-      if (s.barangId === 'ITM-001' || s.barangId.toLowerCase().includes('pct')) {
-        hadDuplicatesOrFiltered = true;
-        continue;
-      }
       const key = `${s.gudangId}-${s.barangId}`;
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
         uniqueStocks.push(s);
-      } else {
-        hadDuplicatesOrFiltered = true;
       }
     }
-
-    if (hadDuplicatesOrFiltered && rawStocks && rawStocks.length !== uniqueStocks.length) {
-      this.setItem(STORAGE_KEYS.STOCKS, uniqueStocks);
-    }
-
     return uniqueStocks;
   }
 
@@ -1676,41 +1608,11 @@ class StorageService {
   }
 
   getSheetsConfig(): GoogleSheetsConfig {
-    const cfg = this.getItem<GoogleSheetsConfig>(STORAGE_KEYS.SHEETS_CONFIG, DEFAULT_SHEETS_CONFIG);
-    let modified = false;
-
-    if (!cfg.gasDeploymentUrl) {
-      cfg.gasDeploymentUrl = DEFAULT_SHEETS_CONFIG.gasDeploymentUrl;
-      modified = true;
-    }
-    if (!cfg.spreadsheetId) {
-      cfg.spreadsheetId = DEFAULT_SHEETS_CONFIG.spreadsheetId;
-      modified = true;
-    }
-    if (!cfg.driveFolderId) {
-      cfg.driveFolderId = DEFAULT_SHEETS_CONFIG.driveFolderId || '1xsrknKxLZVC-YryvoTCbavbUKEn4EwLk';
-      modified = true;
-    }
-    if (cfg.isConnected === undefined) {
-      cfg.isConnected = true;
-      modified = true;
-    }
-    if (cfg.autoSync === undefined) {
-      cfg.autoSync = true;
-      modified = true;
-    }
-
-    if (modified) {
-      this.saveSheetsConfig(cfg);
-    }
-    return cfg;
+    return this.getItem<GoogleSheetsConfig>(STORAGE_KEYS.SHEETS_CONFIG, DEFAULT_SHEETS_CONFIG);
   }
 
   saveSheetsConfig(cfg: GoogleSheetsConfig): void {
     this.setItem(STORAGE_KEYS.SHEETS_CONFIG, cfg);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('sijajul_data_updated', { detail: { action: 'sheetsConfigUpdated', config: cfg } }));
-    }
   }
 
   // Automatic Number Generator
@@ -2527,26 +2429,7 @@ class StorageService {
   }
 
   getLogoConfig(): AppLogoConfig {
-    const cfg = this.getItem<AppLogoConfig>(STORAGE_KEYS.LOGO_CONFIG, DEFAULT_LOGO_CONFIG);
-    let modified = false;
-
-    // Pastikan link Google Drive resmi 1sx65Ff selalu aktif dan tersimpan permanen
-    if (!cfg.logoJayaRaya || cfg.logoJayaRaya === '/images/logo_jaya_raya.svg' || !cfg.logoJayaRaya.includes('1sx65Ff')) {
-      cfg.logoJayaRaya = 'https://drive.google.com/drive/u/0/folders/1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5';
-      modified = true;
-    }
-    if (!cfg.logoKesehatan || cfg.logoKesehatan === '/images/logo_kesehatan.svg' || !cfg.logoKesehatan.includes('1sx65Ff')) {
-      cfg.logoKesehatan = '1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5';
-      modified = true;
-    }
-    if (!cfg.driveAssetId || cfg.driveAssetId !== '1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5') {
-      cfg.driveAssetId = '1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5';
-      modified = true;
-    }
-    if (modified) {
-      this.setItem(STORAGE_KEYS.LOGO_CONFIG, cfg);
-    }
-    return cfg;
+    return this.getItem<AppLogoConfig>(STORAGE_KEYS.LOGO_CONFIG, DEFAULT_LOGO_CONFIG);
   }
 
   saveLogoConfig(config: AppLogoConfig): void {
@@ -3063,165 +2946,33 @@ class StorageService {
   checkAndAutoPurgeDummy(): void {
     try {
       if (typeof window === 'undefined') return;
-      const flag = localStorage.getItem('sijajul_purge_demo_transactions_and_requests_v21');
+      const flag = localStorage.getItem('sijajul_pg_clean_v1');
       if (!flag) {
-        // Bersihkan seluruh data permintaan, logistik, transaksi mutasi, BAST, SBBK demo dari lokal browser
-        this.setItem(STORAGE_KEYS.REQUESTS, []);
-        this.setItem(STORAGE_KEYS.DROPPINGS, []);
-        this.setItem(STORAGE_KEYS.BAST_DOCS, []);
-        this.setItem(STORAGE_KEYS.SBBK_DOCS, []);
-        this.setItem(STORAGE_KEYS.MUTATIONS, []);
-        this.setItem(STORAGE_KEYS.OPNAMES, []);
-        this.setItem(STORAGE_KEYS.TRANSACTIONS, []);
-        this.setItem(STORAGE_KEYS.PROPOSALS, []);
-        this.setItem(STORAGE_KEYS.ACTIVITY_LOGS, []);
-
-        // Hapus akun demo dari lokal
-        const users = this.getUsers().filter(u => !isDemoUser(u));
-        this.saveUsers(users);
-
-        // Bersihkan Paracetamol dari daftar barang jika ada
-        const items = this.getItems().filter(i => {
-          const n = (i.namaBarang || '').toLowerCase();
-          const k = (i.kodeBarang || '').toLowerCase();
-          return !n.includes('paracetamol') && !k.includes('pct');
-        });
-        this.saveItems(items);
-
-        // Pasang konfigurasi logo resmi Google Drive yang tersimpan secara global di semua browser
-        const currentLogo = this.getLogoConfig();
-        this.saveLogoConfig({
-          ...currentLogo,
-          logoJayaRaya: 'https://drive.google.com/file/d/1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5/view',
-          logoKesehatan: '1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5',
-          driveAssetId: '1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5',
-          useDriveAsset: true
-        });
-
-        // Pastikan konfigurasi Google Spreadsheet & GAS terpasang aktif
-        const targetGasUrl = 'https://script.google.com/macros/s/AKfycbwK2MD6O2YVPmrkI4c9XB9feTOYyKn2nx74M3Vd3eyQL35JzBNRjwr_di3LIgKlJI1tHA/exec';
-        const targetSpreadsheetId = '1BxiMVs0XRA5nFMdKvBdBZ_jgnUUqptlbs74OgvE2upms';
-        const cfg = this.getSheetsConfig();
-        cfg.spreadsheetId = targetSpreadsheetId;
-        cfg.gasDeploymentUrl = targetGasUrl;
-        cfg.driveFolderId = '1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5';
-        cfg.autoSync = true;
-        cfg.isConnected = true;
-        this.saveSheetsConfig(cfg);
-
-        localStorage.setItem('sijajul_purge_demo_transactions_and_requests_v21', 'true');
-        window.dispatchEvent(new CustomEvent('sijajul_data_updated'));
-      }
-
-      // Pastikan konfigurasi Logo Drive resmi 1sx65Ff & Google Spreadsheet tersimpan permanen di semua browser
-      const logoDriveFlag = localStorage.getItem('sijajul_drive_logos_permanen_v28');
-      if (!logoDriveFlag) {
-        const curLogo = this.getLogoConfig();
-        this.saveLogoConfig({
-          ...curLogo,
-          logoJayaRaya: 'https://drive.google.com/drive/u/0/folders/1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5',
-          logoKesehatan: '1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5',
-          driveAssetId: '1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5',
-          useDriveAsset: true
-        });
-
-        const curSheets = this.getSheetsConfig();
-        this.saveSheetsConfig({
-          ...curSheets,
-          spreadsheetId: '1BxiMVs0XRA5nFMdKvBdBZ_jgnUUqptlbs74OgvE2upms',
-          gasDeploymentUrl: 'https://script.google.com/macros/s/AKfycbwK2MD6O2YVPmrkI4c9XB9feTOYyKn2nx74M3Vd3eyQL35JzBNRjwr_di3LIgKlJI1tHA/exec',
-          driveFolderId: '1sx65Ff-VWSPYeEoC2ZcNa9PUDAz-htk5',
-          autoSync: true,
-          isConnected: true
-        });
-
-        localStorage.setItem('sijajul_drive_logos_permanen_v28', 'true');
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('sijajul_data_updated'));
+        this.suppressSyncEvent = true;
+        try {
+          this.setItem(STORAGE_KEYS.USERS, []);
+          this.setItem(STORAGE_KEYS.CURRENT_USER, null);
+          this.setItem(STORAGE_KEYS.WAREHOUSES, []);
+          this.setItem(STORAGE_KEYS.CATEGORIES, []);
+          this.setItem(STORAGE_KEYS.ITEMS, []);
+          this.setItem(STORAGE_KEYS.STOCKS, []);
+          this.setItem(STORAGE_KEYS.REQUESTS, []);
+          this.setItem(STORAGE_KEYS.DROPPINGS, []);
+          this.setItem(STORAGE_KEYS.BAST_DOCS, []);
+          this.setItem(STORAGE_KEYS.SBBK_DOCS, []);
+          this.setItem(STORAGE_KEYS.MUTATIONS, []);
+          this.setItem(STORAGE_KEYS.OPNAMES, []);
+          this.setItem(STORAGE_KEYS.TRANSACTIONS, []);
+          this.setItem(STORAGE_KEYS.PROPOSALS, []);
+          this.setItem(STORAGE_KEYS.ACTIVITY_LOGS, []);
+          this.setItem(STORAGE_KEYS.NOTIFICATIONS, []);
+          localStorage.setItem('sijajul_pg_clean_v1', 'true');
+        } finally {
+          this.suppressSyncEvent = false;
         }
-      }
-
-      // Pastikan deduplikasi data barang dan stok berjalan otomatis untuk semua browser
-      const dedupFlag = localStorage.getItem('sijajul_dedup_items_v22');
-      if (!dedupFlag) {
-        const cleanItems = this.getItems();
-        this.saveItems(cleanItems);
-        const cleanStocks = this.getStocks();
-        this.saveStocks(cleanStocks);
-        localStorage.setItem('sijajul_dedup_items_v22', 'true');
-      }
-
-      // Pastikan data harga satuan terisi secara otomatis jika belum ada atau bernilai 0
-      const priceFlag = localStorage.getItem('sijajul_backfill_harga_satuan_v24');
-      if (!priceFlag) {
-        const defaultCatalogPrices: Record<string, number> = {
-          'MED-AMX-500': 850,
-          'MED-CPT-025': 450,
-          'MED-ANT-001': 350,
-          'BHP-MSK-003': 35000,
-          'BHP-SPT-003': 1500,
-          'BHP-HNS-500': 28000,
-          'ATK-HVS-080': 55000,
-          'ATK-BLP-001': 36000,
-          'ALK-TNS-001': 450000
-        };
-
-        const currentItems = this.getItems();
-        let changed = false;
-        const updatedItems = currentItems.map(item => {
-          const currentPrice = Number(item.hargaSatuan || item.hargaEstimasi || 0);
-          if (currentPrice > 0) return item;
-
-          let newPrice = defaultCatalogPrices[item.kodeBarang] || defaultCatalogPrices[item.id];
-          if (!newPrice) {
-            const cat = (item.kategoriNama || '').toLowerCase();
-            if (cat.includes('obat')) newPrice = 750;
-            else if (cat.includes('bhp')) newPrice = 5000;
-            else if (cat.includes('alat kesehatan') || cat.includes('alk')) newPrice = 250000;
-            else if (cat.includes('atk') || cat.includes('kantor')) newPrice = 25000;
-            else newPrice = 15000;
-          }
-
-          changed = true;
-          return {
-            ...item,
-            hargaSatuan: newPrice,
-            hargaEstimasi: newPrice
-          };
-        });
-
-        if (changed) {
-          this.saveItems(updatedItems);
-          window.dispatchEvent(new CustomEvent('sijajul_data_updated'));
-        }
-        localStorage.setItem('sijajul_backfill_harga_satuan_v24', 'true');
-      }
-
-      // Pastikan setiap item memiliki alokasi Sumber Anggaran (APBD / BLUD)
-      const sumberFlag = localStorage.getItem('sijajul_backfill_sumber_anggaran_v25');
-      if (!sumberFlag) {
-        const bludKeywords = ['antasida', 'spuit', 'hvs', 'ballpoint', 'blp', 'ant', 'spt'];
-        const allItems = this.getItems();
-        let changed = false;
-        const updated = allItems.map(item => {
-          if (item.sumberAnggaran) return item;
-          const k = (item.kodeBarang || '').toLowerCase();
-          const n = (item.namaBarang || '').toLowerCase();
-          const isBlud = bludKeywords.some(w => k.includes(w) || n.includes(w));
-          changed = true;
-          return {
-            ...item,
-            sumberAnggaran: isBlud ? 'BLUD' : 'APBD'
-          };
-        });
-        if (changed) {
-          this.saveItems(updated);
-          window.dispatchEvent(new CustomEvent('sijajul_data_updated'));
-        }
-        localStorage.setItem('sijajul_backfill_sumber_anggaran_v25', 'true');
       }
     } catch (e) {
-      console.warn('Auto dummy purge check warning:', e);
+      console.warn('Database cache cleanup warning:', e);
     }
   }
 }

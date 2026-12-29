@@ -76,7 +76,7 @@ export const IncomingItemView: React.FC<IncomingItemViewProps> = ({
   ];
 
   const unitOptions = [
-    'Box', 'Botol', 'Pcs', 'Strip', 'Ampul', 'Vial', 'Tube', 'Rim', 'Roll', 'Lembar', 'Paket', 'Set', 'Tablet', 'Kapsul'
+    'Pak', 'Paket', 'Buah', 'Box', 'Botol', 'Pcs', 'Strip', 'Ampul', 'Vial', 'Tube', 'Rim', 'Roll', 'Lembar', 'Set', 'Tablet', 'Kapsul'
   ];
 
   const loadData = () => {

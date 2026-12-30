@@ -31,6 +31,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
   const [authMode, setAuthMode] = useState<'checking' | 'server' | 'gas' | 'unconfigured'>('checking');
   const [hasUsers, setHasUsers] = useState<boolean | null>(null);
   const [hasPasswordUsers, setHasPasswordUsers] = useState<boolean>(true);
+  const [hasSuperAdmin, setHasSuperAdmin] = useState<boolean>(true);
+  const [activeForm, setActiveForm] = useState<'login' | 'setup'>('login');
   const [errorMessage, setErrorMessage] = useState('');
   const [noticeMessage, setNoticeMessage] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -44,9 +46,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // First-run admin setup state (shown only when database has 0 users)
+  // First-run Super Admin setup state (shown only when no active password-enabled Super Admin exists)
   const [setupNama, setSetupNama] = useState('');
-  const [setupUsername, setSetupUsername] = useState('');
+  const [setupUsername, setSetupUsername] = useState('superadmin');
   const [setupEmail, setSetupEmail] = useState('');
   const [setupPassword, setSetupPassword] = useState('');
   const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
@@ -60,9 +62,15 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
       setAuthMode('server');
       setHasUsers(res.hasUsers);
       setHasPasswordUsers(res.hasPasswordUsers);
+      setHasSuperAdmin(res.hasSuperAdmin);
+      if (!res.hasSuperAdmin) {
+        setActiveForm('setup');
+      } else {
+        setActiveForm('login');
+      }
       if (res.hasUsers && !res.hasPasswordUsers) {
         setNoticeMessage(
-          'Akun yang terdaftar saat ini masuk melalui Google dan belum memiliki kata sandi. Klik "Masuk dengan Akun Google" di bawah, lalu atur kata sandi di menu Manajemen Pengguna.'
+          'Akun yang terdaftar saat ini belum memiliki kata sandi. Buat akun Super Admin di tab sebelah, atau masuk dengan Akun Google lalu atur kata sandi di Manajemen Pengguna.'
         );
       }
       return;
@@ -72,11 +80,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         setAuthMode('server');
         setHasUsers(true);
         setHasPasswordUsers(true);
+        setHasSuperAdmin(true);
+        setActiveForm('login');
         return;
       }
     }
 
-    // Static hosting (GitHub / Hostinger shared hosting): use Google Apps Script v3.1
+    // Static hosting (GitHub / Hostinger shared hosting): use Google Apps Script v3.2
     const gasCfg = await gasService.ensureConfigLoaded();
     setGasUrlInput(gasCfg.webAppUrl || '');
     const gasStatus = await gasService.checkAuthStatus();
@@ -84,18 +94,26 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
       setAuthMode('gas');
       setHasUsers(gasStatus.hasUsers);
       setHasPasswordUsers(gasStatus.hasPasswordUsers);
+      setHasSuperAdmin(gasStatus.hasSuperAdmin);
+      if (!gasStatus.hasSuperAdmin) {
+        setActiveForm('setup');
+      } else {
+        setActiveForm('login');
+      }
       if (gasStatus.hasUsers && !gasStatus.hasPasswordUsers) {
         setNoticeMessage(
-          'Belum ada akun yang memiliki kata sandi di Google Spreadsheet. Gunakan menu "SI JAJUL → Atur Password Akun Pengguna" di Spreadsheet Anda atau masuk dengan Akun Google.'
+          'Belum ada akun yang memiliki kata sandi di Google Spreadsheet. Gunakan formulir Buat Super Admin atau menu "SI JAJUL → Buat / Reset Super Admin" di Spreadsheet Anda.'
         );
       }
     } else {
       setAuthMode('unconfigured');
       setHasUsers(true);
       setHasPasswordUsers(false);
+      setHasSuperAdmin(true);
+      setActiveForm('login');
       setNoticeMessage(
         gasStatus.message ||
-          'Login username/password di Hostinger memerlukan koneksi Google Apps Script (Code.gs v3.1) yang aktif.'
+          'Login username/password di Hostinger memerlukan koneksi Google Apps Script (Code.gs v3.2) yang aktif.'
       );
     }
   };
@@ -169,15 +187,17 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
       if (!status.supported) {
         setErrorMessage(
           status.message ||
-            'URL merespons tetapi belum mendukung login v3.1. Perbarui Code.gs di Apps Script lalu deploy ulang versi baru.'
+            'URL merespons tetapi belum mendukung login v3.2. Perbarui Code.gs di Apps Script lalu deploy ulang versi baru.'
         );
         return;
       }
       setAuthMode('gas');
       setHasUsers(status.hasUsers);
       setHasPasswordUsers(status.hasPasswordUsers);
+      setHasSuperAdmin(status.hasSuperAdmin);
+      setActiveForm(!status.hasSuperAdmin ? 'setup' : 'login');
       setShowGasConnect(false);
-      setNoticeMessage('Berhasil terhubung ke Google Apps Script. Silakan masuk dengan akun Anda.');
+      setNoticeMessage('Berhasil terhubung ke Google Apps Script. Silakan masuk atau buat akun Super Admin.');
     } finally {
       setIsLoading(false);
     }
@@ -217,16 +237,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         setSessionToken(token);
         setHasUsers(true);
         setHasPasswordUsers(true);
+        setHasSuperAdmin(true);
         await finishAuthenticatedSession(user, true);
       } else {
         const { token, user } = await dbSyncService.bootstrapFirstAdmin(payload);
         setSessionToken(token);
         setHasUsers(true);
         setHasPasswordUsers(true);
+        setHasSuperAdmin(true);
         await finishAuthenticatedSession(user, false);
       }
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Gagal membuat akun administrator pertama.');
+      setErrorMessage(err?.message || 'Gagal membuat akun Super Admin pertama.');
     } finally {
       setIsLoading(false);
     }
@@ -368,17 +390,34 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
                 <Loader2 className="w-5 h-5 animate-spin text-teal-400" />
                 <span>Menyiapkan halaman masuk...</span>
               </div>
-            ) : hasUsers === false ? (
+            ) : !hasSuperAdmin && activeForm === 'setup' ? (
               <>
+                <div className="mb-4 flex items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => { setActiveForm('setup'); setErrorMessage(''); }}
+                    className="flex-1 py-2 rounded-lg text-xs font-bold bg-teal-600 text-white cursor-pointer"
+                  >
+                    Buat Super Admin
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setActiveForm('login'); setErrorMessage(''); }}
+                    className="flex-1 py-2 rounded-lg text-xs font-bold text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    Masuk Akun Ada
+                  </button>
+                </div>
+
                 <div className="mb-5">
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-950/70 border border-amber-700/60 text-amber-200 text-[10px] font-bold uppercase tracking-wider mb-2">
-                    Setup Pertama Kali
+                    Setup Super Admin Pertama
                   </div>
                   <h2 className="text-xl font-extrabold text-white">
-                    Buat Akun Administrator Pertama
+                    Buat Akun Super Admin
                   </h2>
                   <p className="text-xs text-slate-400 mt-1">
-                    Database belum memiliki akun pengguna. Buat akun Administrator utama Anda terlebih dahulu.
+                    Atur username dan password pilihan Anda. Setelah aktif, Anda langsung masuk sebagai Super Admin untuk membuat akun pegawai lainnya di menu Manajemen Pengguna.
                   </p>
                 </div>
 
@@ -411,7 +450,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
                         required
                         value={setupUsername}
                         onChange={(e) => setSetupUsername(e.target.value.toLowerCase().replace(/\s+/g, ''))}
-                        placeholder="admin"
+                        placeholder="superadmin"
                         className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white font-mono placeholder:text-slate-500 focus:outline-none focus:border-teal-500 focus:ring-1 focus:ring-teal-500"
                       />
                     </div>
@@ -481,6 +520,25 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
               </>
             ) : (
               <>
+                {!hasSuperAdmin && (
+                  <div className="mb-4 flex items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => { setActiveForm('setup'); setErrorMessage(''); }}
+                      className="flex-1 py-2 rounded-lg text-xs font-bold text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      Buat Super Admin
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setActiveForm('login'); setErrorMessage(''); }}
+                      className="flex-1 py-2 rounded-lg text-xs font-bold bg-teal-600 text-white cursor-pointer"
+                    >
+                      Masuk Akun Ada
+                    </button>
+                  </div>
+                )}
+
                 <div className="mb-6">
                   <h2 className="text-xl sm:text-2xl font-extrabold text-white">
                     Masuk ke SI JAJUL

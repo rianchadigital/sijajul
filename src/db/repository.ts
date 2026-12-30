@@ -166,6 +166,185 @@ export async function hasAnyPasswordUser(): Promise<boolean> {
   }
 }
 
+export async function hasActiveSuperAdminWithPassword(): Promise<boolean> {
+  try {
+    const rows = await db
+      .select({
+        id: users.id,
+        role: users.role,
+        statusAktif: users.statusAktif,
+        passwordHash: users.passwordHash,
+      })
+      .from(users);
+    return rows.some(
+      (r) =>
+        r.role === 'ADMIN' &&
+        r.statusAktif &&
+        Boolean(r.passwordHash && r.passwordHash.trim().length > 0)
+    );
+  } catch (error) {
+    console.error('hasActiveSuperAdminWithPassword failed:', error);
+    throw new Error('Database query failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function ensureEnvSuperAdmin(params: {
+  username: string;
+  passwordHash: string;
+}) {
+  const cleanUsername = params.username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '') || 'superadmin';
+  const email = `${cleanUsername}@puskesmas.local`;
+  try {
+    const existing = await db
+      .select()
+      .from(users)
+      .where(sql`LOWER(TRIM(${users.username})) = ${cleanUsername}`)
+      .limit(1);
+
+    if (existing[0]) {
+      const [updated] = await db
+        .update(users)
+        .set({
+          role: 'ADMIN',
+          statusAktif: true,
+          jabatan: existing[0].jabatan || 'Super Admin Sistem',
+          passwordHash: params.passwordHash,
+          updatedAt: new Date(),
+        })
+        .where(eq(users.id, existing[0].id))
+        .returning();
+      return updated;
+    }
+
+    const id = 'USR-SUPERADMIN';
+    const uid = `local:superadmin-${cleanUsername}`;
+    const [created] = await db
+      .insert(users)
+      .values({
+        id,
+        uid,
+        email,
+        nip: '',
+        nama: 'Super Admin',
+        jabatan: 'Super Admin Sistem',
+        unitKerja: 'Puskesmas Kepulauan Seribu Selatan',
+        tempatTugas: 'Puskesmas Kepulauan Seribu Selatan',
+        gudangId: null,
+        gudangNama: '',
+        role: 'ADMIN',
+        username: cleanUsername,
+        statusAktif: true,
+        telepon: '',
+        passwordHash: params.passwordHash,
+      })
+      .onConflictDoUpdate({
+        target: users.id,
+        set: {
+          username: cleanUsername,
+          role: 'ADMIN',
+          statusAktif: true,
+          passwordHash: params.passwordHash,
+          updatedAt: new Date(),
+        },
+      })
+      .returning();
+
+    return created;
+  } catch (error) {
+    console.error('ensureEnvSuperAdmin failed:', error);
+    throw new Error('Database query failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function setupFirstSuperAdmin(params: {
+  username: string;
+  nama: string;
+  email: string;
+  passwordHash: string;
+}) {
+  try {
+    return await db.transaction(async (tx) => {
+      const existingRows = await tx
+        .select()
+        .from(users);
+
+      const alreadyHasSuperAdmin = existingRows.some(
+        (r) =>
+          r.role === 'ADMIN' &&
+          r.statusAktif &&
+          Boolean(r.passwordHash && r.passwordHash.trim().length > 0)
+      );
+      if (alreadyHasSuperAdmin) {
+        return null;
+      }
+
+      const cleanUsername = params.username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+      const cleanEmail = params.email.trim().toLowerCase() || `${cleanUsername}@puskesmas.local`;
+
+      // If an existing passwordless ADMIN matches username or email, upgrade it cleanly
+      const match = existingRows.find(
+        (r) =>
+          r.role === 'ADMIN' &&
+          ((r.username && r.username.trim().toLowerCase() === cleanUsername) ||
+            (params.email && r.email && r.email.trim().toLowerCase() === cleanEmail))
+      );
+
+      if (match) {
+        const [updated] = await tx
+          .update(users)
+          .set({
+            username: cleanUsername,
+            nama: params.nama.trim() || match.nama,
+            email: cleanEmail,
+            jabatan: match.jabatan || 'Super Admin Sistem',
+            role: 'ADMIN',
+            statusAktif: true,
+            passwordHash: params.passwordHash,
+            updatedAt: new Date(),
+          })
+          .where(eq(users.id, match.id))
+          .returning();
+        return updated;
+      }
+
+      // Otherwise create a new dedicated Super Admin account
+      let nextNum = 1;
+      const usedIds = new Set(existingRows.map((r) => r.id.toUpperCase()));
+      while (usedIds.has(`USR-${String(nextNum).padStart(3, '0')}`)) {
+        nextNum++;
+      }
+      const id = `USR-${String(nextNum).padStart(3, '0')}`;
+      const uid = `local:superadmin-${Date.now()}`;
+
+      const [created] = await tx
+        .insert(users)
+        .values({
+          id,
+          uid,
+          email: cleanEmail,
+          nip: '',
+          nama: params.nama.trim(),
+          jabatan: 'Super Admin Sistem',
+          unitKerja: 'Puskesmas Kepulauan Seribu Selatan',
+          tempatTugas: 'Puskesmas Kepulauan Seribu Selatan',
+          gudangId: null,
+          gudangNama: '',
+          role: 'ADMIN',
+          username: cleanUsername,
+          statusAktif: true,
+          telepon: '',
+          passwordHash: params.passwordHash,
+        })
+        .returning();
+
+      return created;
+    });
+  } catch (error) {
+    console.error('setupFirstSuperAdmin failed:', error);
+    throw new Error('Database query failed. Please try again later.', { cause: error });
+  }
+}
+
 export async function findUserForLogin(identifier: string) {
   const raw = identifier.trim();
   const clean = raw.toLowerCase();
@@ -195,44 +374,7 @@ export async function bootstrapFirstAdmin(params: {
   email: string;
   passwordHash: string;
 }) {
-  try {
-    return await db.transaction(async (tx) => {
-      const [{ total }] = await tx.select({ total: count() }).from(users);
-      if (Number(total) > 0) {
-        return null;
-      }
-      const cleanUsername = params.username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
-      const cleanEmail = params.email.trim().toLowerCase() || `${cleanUsername}@puskesmas.local`;
-      const uid = `local:admin-${Date.now()}`;
-      const id = `USR-001`;
-
-      const [created] = await tx
-        .insert(users)
-        .values({
-          id,
-          uid,
-          email: cleanEmail,
-          nip: '',
-          nama: params.nama.trim(),
-          jabatan: 'Administrator Sistem',
-          unitKerja: 'Puskesmas Kepulauan Seribu Selatan',
-          tempatTugas: 'Puskesmas Kepulauan Seribu Selatan',
-          gudangId: null,
-          gudangNama: '',
-          role: 'ADMIN',
-          username: cleanUsername,
-          statusAktif: true,
-          telepon: '',
-          passwordHash: params.passwordHash,
-        })
-        .returning();
-
-      return created;
-    });
-  } catch (error) {
-    console.error('bootstrapFirstAdmin failed:', error);
-    throw new Error('Database query failed. Please try again later.', { cause: error });
-  }
+  return setupFirstSuperAdmin(params);
 }
 
 export async function updateUserPasswordHashById(userId: string, passwordHash: string) {

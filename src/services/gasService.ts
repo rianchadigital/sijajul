@@ -144,10 +144,22 @@ class GasService {
     }
   }
 
-  async checkAuthStatus(): Promise<{ supported: boolean; hasUsers: boolean; hasPasswordUsers: boolean; message?: string }> {
+  async checkAuthStatus(): Promise<{
+    supported: boolean;
+    hasUsers: boolean;
+    hasPasswordUsers: boolean;
+    hasSuperAdmin: boolean;
+    message?: string;
+  }> {
     const cfg = await this.ensureConfigLoaded();
     if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
-      return { supported: false, hasUsers: true, hasPasswordUsers: false, message: 'URL Web App Google Apps Script belum diatur.' };
+      return {
+        supported: false,
+        hasUsers: true,
+        hasPasswordUsers: false,
+        hasSuperAdmin: false,
+        message: 'URL Web App Google Apps Script belum diatur.',
+      };
     }
     try {
       const data = await this.gasGet(cfg.webAppUrl, {
@@ -159,19 +171,22 @@ class GasService {
           supported: true,
           hasUsers: Boolean(data.hasUsers),
           hasPasswordUsers: Boolean(data.hasPasswordUsers),
+          hasSuperAdmin: data.hasSuperAdmin !== undefined ? Boolean(data.hasSuperAdmin) : Boolean(data.hasPasswordUsers),
         };
       }
       return {
         supported: false,
         hasUsers: true,
         hasPasswordUsers: false,
-        message: data?.message || 'Skrip Google Apps Script perlu diperbarui ke versi v3.1.',
+        hasSuperAdmin: false,
+        message: data?.message || 'Skrip Google Apps Script perlu diperbarui ke versi v3.2.',
       };
     } catch (err: any) {
       return {
         supported: false,
         hasUsers: true,
         hasPasswordUsers: false,
+        hasSuperAdmin: false,
         message: err?.message || 'Tidak dapat menghubungi Google Apps Script.',
       };
     }
@@ -188,12 +203,12 @@ class GasService {
       throw new Error('URL Web App Google Apps Script belum diatur.');
     }
     const data = await this.gasPost(cfg.webAppUrl, {
-      action: 'bootstrapAdmin',
+      action: 'setupSuperAdmin',
       spreadsheetId: cfg.spreadsheetId || '',
       ...params,
     });
     if (!data || !data.success || !data.token || !data.user) {
-      throw new Error(data?.message || 'Gagal membuat akun administrator pertama di Spreadsheet.');
+      throw new Error(data?.message || 'Gagal membuat akun Super Admin pertama di Spreadsheet.');
     }
     return { token: data.token as string, user: data.user as User };
   }

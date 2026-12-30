@@ -367,7 +367,7 @@ class DbSyncService {
     }, Math.max(1000, intervalMs));
   }
 
-  async checkAuthStatus(): Promise<{ hasUsers: boolean; hasPasswordUsers: boolean }> {
+  async checkAuthStatus(): Promise<{ hasUsers: boolean; hasPasswordUsers: boolean; hasSuperAdmin: boolean }> {
     const res = await fetch('/api/auth/status', { cache: 'no-store' });
     if (isStaticHostResponse(res)) {
       this.staticHostDetected = true;
@@ -381,6 +381,7 @@ class DbSyncService {
     return {
       hasUsers: Boolean(data.hasUsers),
       hasPasswordUsers: data.hasPasswordUsers !== undefined ? Boolean(data.hasPasswordUsers) : Boolean(data.hasUsers),
+      hasSuperAdmin: data.hasSuperAdmin !== undefined ? Boolean(data.hasSuperAdmin) : Boolean(data.hasPasswordUsers),
     };
   }
 
@@ -390,7 +391,7 @@ class DbSyncService {
     email?: string;
     password: string;
   }): Promise<{ token: string; user: User }> {
-    const res = await fetch('/api/auth/bootstrap-admin', {
+    const res = await fetch('/api/auth/setup-super-admin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -12,8 +13,10 @@ import {
   getUserByUid,
   hasAnyUser,
   hasAnyPasswordUser,
+  hasActiveSuperAdminWithPassword,
+  ensureEnvSuperAdmin,
+  setupFirstSuperAdmin,
   findUserForLogin,
-  bootstrapFirstAdmin,
   updateUserPasswordHashById,
   getFullDatabaseState,
   syncCollectionsToDb,
@@ -22,6 +25,19 @@ import {
   type SyncPayload,
 } from './src/db/repository.ts';
 import { testDatabaseConnection } from './src/db/index.ts';
+
+function safeStringEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function getEnvSuperAdmin() {
+  const pass = (process.env['SUPER_ADMIN_PASSWORD'] || '').trim();
+  if (!pass) return null;
+  const user = (process.env['SUPER_ADMIN_USERNAME'] || 'superadmin').trim().toLowerCase() || 'superadmin';
+  return { username: user, password: pass };
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,32 +83,43 @@ async function startServer() {
 
   app.use(express.json({ limit: '10mb' }));
 
-  // Check whether any user / password-enabled user exists yet (booleans only, no user data exposed)
+  // Check whether any user / password-enabled Super Admin exists yet (booleans only, no user data exposed)
   app.get('/api/auth/status', async (_req, res) => {
     try {
-      const [initialized, hasPassword] = await Promise.all([
+      const envAdmin = getEnvSuperAdmin();
+      const [initialized, hasPassword, hasDbSuperAdmin] = await Promise.all([
         hasAnyUser(),
         hasAnyPasswordUser(),
+        hasActiveSuperAdminWithPassword(),
       ]);
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ hasUsers: initialized, hasPasswordUsers: hasPassword });
+      res.json({
+        hasUsers: initialized || Boolean(envAdmin),
+        hasPasswordUsers: hasPassword || Boolean(envAdmin),
+        hasSuperAdmin: hasDbSuperAdmin || Boolean(envAdmin),
+      });
     } catch (error) {
       console.error('GET /api/auth/status error:', error);
       res.status(500).json({ error: 'Gagal memeriksa status akun.' });
     }
   });
 
-  // One-time first-run administrator setup (locks permanently once any user exists)
-  app.post('/api/auth/bootstrap-admin', async (req, res) => {
+  // One-time first-run Super Admin setup (locks permanently once any active ADMIN has a password or SUPER_ADMIN_PASSWORD env is set)
+  const handleSuperAdminSetup = async (req: express.Request, res: express.Response) => {
     try {
+      if (getEnvSuperAdmin()) {
+        res.status(409).json({ error: 'Akun Super Admin sudah dikonfigurasi melalui Secrets server. Silakan masuk melalui formulir login.' });
+        return;
+      }
+
       const { username, nama, email, password } = req.body || {};
-      const cleanUsername = String(username || '').trim().toLowerCase();
+      const cleanUsername = String(username || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
       const cleanNama = String(nama || '').trim();
       const cleanEmail = String(email || '').trim().toLowerCase();
       const cleanPass = String(password || '');
 
       if (!cleanUsername || cleanUsername.length < 3) {
-        res.status(400).json({ error: 'Username minimal 3 karakter.' });
+        res.status(400).json({ error: 'Username minimal 3 karakter (huruf/angka/titik/underscore).' });
         return;
       }
       if (!cleanNama) {
@@ -105,7 +132,7 @@ async function startServer() {
       }
 
       const passwordHash = hashPassword(cleanPass);
-      const created = await bootstrapFirstAdmin({
+      const created = await setupFirstSuperAdmin({
         username: cleanUsername,
         nama: cleanNama,
         email: cleanEmail,
@@ -113,7 +140,7 @@ async function startServer() {
       });
 
       if (!created) {
-        res.status(409).json({ error: 'Akun administrator sudah tersedia. Silakan masuk melalui formulir login.' });
+        res.status(409).json({ error: 'Akun Super Admin sudah aktif. Silakan masuk melalui formulir login.' });
         return;
       }
 
@@ -129,12 +156,15 @@ async function startServer() {
         user: sanitizeUser(created),
       });
     } catch (error) {
-      console.error('POST /api/auth/bootstrap-admin error:', error);
-      res.status(500).json({ error: 'Gagal membuat akun administrator pertama.' });
+      console.error('POST /api/auth/setup-super-admin error:', error);
+      res.status(500).json({ error: 'Gagal membuat akun Super Admin pertama.' });
     }
-  });
+  };
 
-  // Username / NIP / Email + Password Login (server-side scrypt verification)
+  app.post('/api/auth/bootstrap-admin', handleSuperAdminSetup);
+  app.post('/api/auth/setup-super-admin', handleSuperAdminSetup);
+
+  // Username / NIP / Email + Password Login (server-side scrypt verification + env SUPER_ADMIN override)
   app.post('/api/auth/login', async (req, res) => {
     try {
       const { username, password } = req.body || {};
@@ -146,6 +176,30 @@ async function startServer() {
         return;
       }
 
+      // Configured process.env SUPER_ADMIN_PASSWORD always takes precedence for the Super Admin account
+      const envAdmin = getEnvSuperAdmin();
+      if (envAdmin && identifier.toLowerCase() === envAdmin.username) {
+        if (!safeStringEqual(rawPassword, envAdmin.password)) {
+          res.status(401).json({ error: 'Username/NIP atau password tidak valid.' });
+          return;
+        }
+        const ensured = await ensureEnvSuperAdmin({
+          username: envAdmin.username,
+          passwordHash: hashPassword(envAdmin.password),
+        });
+        const token = signSessionToken({
+          uid: ensured.uid,
+          email: ensured.email,
+          name: ensured.nama,
+          role: ensured.role,
+        });
+        res.json({
+          token,
+          user: sanitizeUser(ensured),
+        });
+        return;
+      }
+
       const user = await findUserForLogin(identifier);
       if (!user) {
         res.status(401).json({ error: 'Username/NIP atau password tidak valid.' });
@@ -154,7 +208,7 @@ async function startServer() {
 
       if (!user.passwordHash) {
         res.status(401).json({
-          error: 'Akun ini belum memiliki kata sandi. Masuk dengan Akun Google (atau minta Admin mengatur kata sandi) di menu Manajemen Pengguna.',
+          error: 'Akun ini belum memiliki kata sandi. Gunakan tab "Buat Super Admin", masuk dengan Akun Google, atau minta Administrator mengatur kata sandi.',
         });
         return;
       }

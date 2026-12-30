@@ -1,4 +1,4 @@
-import { count, eq, ne, notInArray, or } from 'drizzle-orm';
+import { count, eq, ne, notInArray, or, sql } from 'drizzle-orm';
 import { hashPassword } from '../lib/auth-security.ts';
 import { db } from './index.ts';
 import {
@@ -154,8 +154,21 @@ export async function hasAnyUser(): Promise<boolean> {
   }
 }
 
+export async function hasAnyPasswordUser(): Promise<boolean> {
+  try {
+    const rows = await db
+      .select({ id: users.id, passwordHash: users.passwordHash })
+      .from(users);
+    return rows.some((r) => Boolean(r.passwordHash && r.passwordHash.trim().length > 0));
+  } catch (error) {
+    console.error('hasAnyPasswordUser failed:', error);
+    throw new Error('Database query failed. Please try again later.', { cause: error });
+  }
+}
+
 export async function findUserForLogin(identifier: string) {
-  const clean = identifier.trim().toLowerCase();
+  const raw = identifier.trim();
+  const clean = raw.toLowerCase();
   if (!clean) return null;
   try {
     const rows = await db
@@ -163,9 +176,9 @@ export async function findUserForLogin(identifier: string) {
       .from(users)
       .where(
         or(
-          eq(users.username, clean),
-          eq(users.nip, identifier.trim()),
-          eq(users.email, clean)
+          sql`LOWER(TRIM(${users.username})) = ${clean}`,
+          sql`LOWER(TRIM(${users.nip})) = ${clean}`,
+          sql`LOWER(TRIM(${users.email})) = ${clean}`
         )
       )
       .limit(1);
@@ -590,12 +603,15 @@ export async function syncCollectionsToDb(
           const rawPass = typeof raw['password'] === 'string' ? raw['password'].trim() : '';
           const nextHash = rawPass.length >= 4 ? hashPassword(rawPass) : undefined;
           const existingById = await tx.select().from(users).where(eq(users.id, id)).limit(1);
+          const cleanNip = toStr(raw['nip']).trim();
+          const cleanEmail = email.toLowerCase();
           if (existingById.length > 0) {
             await tx
               .update(users)
               .set({
-                nip: toStr(raw['nip']),
+                nip: cleanNip,
                 nama: toStr(raw['nama'], existingById[0].nama),
+                email: cleanEmail || existingById[0].email,
                 jabatan: toStr(raw['jabatan'], 'Pegawai'),
                 unitKerja: toStr(raw['unitKerja']),
                 tempatTugas: toStr(raw['tempatTugas']),
@@ -610,13 +626,15 @@ export async function syncCollectionsToDb(
               })
               .where(eq(users.id, id));
           } else {
+            const existingByUid = await tx.select().from(users).where(eq(users.uid, uid)).limit(1);
+            const finalUid = existingByUid.length > 0 ? `local:${id}-${Date.now()}` : uid;
             await tx
               .insert(users)
               .values({
                 id,
-                uid,
-                email,
-                nip: toStr(raw['nip']),
+                uid: finalUid,
+                email: cleanEmail,
+                nip: cleanNip,
                 nama: toStr(raw['nama'], 'Pegawai'),
                 jabatan: toStr(raw['jabatan'], 'Pegawai'),
                 unitKerja: toStr(raw['unitKerja']),
@@ -629,7 +647,25 @@ export async function syncCollectionsToDb(
                 telepon: toStr(raw['telepon'] ?? raw['noHp']),
                 passwordHash: nextHash || null,
               })
-              .onConflictDoNothing();
+              .onConflictDoUpdate({
+                target: users.id,
+                set: {
+                  nip: cleanNip,
+                  nama: toStr(raw['nama'], 'Pegawai'),
+                  email: cleanEmail,
+                  jabatan: toStr(raw['jabatan'], 'Pegawai'),
+                  unitKerja: toStr(raw['unitKerja']),
+                  tempatTugas: toStr(raw['tempatTugas']),
+                  gudangId: toOptStr(raw['gudangId']),
+                  gudangNama: toStr(raw['gudangNama']),
+                  role: normalizeRole(raw['role']),
+                  username: cleanUsername,
+                  statusAktif: toBool(raw['statusAktif'], true),
+                  telepon: toStr(raw['telepon'] ?? raw['noHp']),
+                  ...(nextHash ? { passwordHash: nextHash } : {}),
+                  updatedAt: new Date(),
+                },
+              });
           }
         }
         const incomingIds = payload.users.map((u) => toStr(u['id']).trim()).filter(Boolean);

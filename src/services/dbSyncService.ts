@@ -1,6 +1,29 @@
-import { authFetch } from '../lib/firebase';
+import { authFetch, getSessionToken } from '../lib/firebase';
 import { storageService } from './storageService';
 import type { User } from '../types';
+
+export class BackendUnavailableError extends Error {
+  constructor(message = 'Backend API Node.js tidak tersedia di hosting ini.') {
+    super(message);
+    this.name = 'BackendUnavailableError';
+  }
+}
+
+function isJsonResponse(res: Response): boolean {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  return ct.includes('application/json');
+}
+
+function isStaticHostResponse(res: Response): boolean {
+  if (res.status === 404 || res.status === 405 || res.status === 501) return true;
+  if (res.ok && !isJsonResponse(res)) return true;
+  return false;
+}
+
+function isGasSession(): boolean {
+  const t = getSessionToken();
+  return Boolean(t && t.startsWith('gas.'));
+}
 
 export interface ServerDatabaseState {
   serverTime?: string;
@@ -77,6 +100,7 @@ class DbSyncService {
   private mutationListenerBound = false;
   private lastPullFailedAt = 0;
   private stoppedForAuth = false;
+  private staticHostDetected = false;
   private lastStateDigest = '';
 
   private bindMutationListener() {
@@ -160,15 +184,27 @@ class DbSyncService {
     return payload;
   }
 
+  isStaticHost(): boolean {
+    return this.staticHostDetected || isGasSession();
+  }
+
   async fetchCurrentUser(): Promise<User | null> {
+    if (isGasSession() || this.staticHostDetected) {
+      throw new BackendUnavailableError();
+    }
     const res = await authFetch('/api/me');
+    if (isStaticHostResponse(res)) {
+      this.staticHostDetected = true;
+      this.stopAutoRefresh();
+      throw new BackendUnavailableError();
+    }
     if (res.status === 401) {
       this.stoppedForAuth = true;
       this.stopAutoRefresh();
       return null;
     }
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
+      const data = isJsonResponse(res) ? await res.json().catch(() => ({})) : {};
       throw new Error(data.error || 'Gagal memuat profil pengguna dari database.');
     }
     this.stoppedForAuth = false;
@@ -182,8 +218,8 @@ class DbSyncService {
 
   async pullState(forceNotify = false): Promise<{ success: boolean; message: string; state?: ServerDatabaseState }> {
     this.bindMutationListener();
-    if (this.inFlightPull || this.stoppedForAuth) {
-      return { success: false, message: 'Sinkronisasi sedang berjalan.' };
+    if (this.inFlightPull || this.stoppedForAuth || isGasSession() || this.staticHostDetected) {
+      return { success: false, message: this.isStaticHost() ? 'Mode Google Spreadsheet aktif.' : 'Sinkronisasi sedang berjalan.' };
     }
     // Back off briefly if the previous request failed (never spam failing endpoints)
     if (!forceNotify && this.lastPullFailedAt > 0 && Date.now() - this.lastPullFailedAt < 5000) {
@@ -193,6 +229,11 @@ class DbSyncService {
     this.inFlightPull = true;
     try {
       const res = await authFetch('/api/db/state');
+      if (isStaticHostResponse(res)) {
+        this.staticHostDetected = true;
+        this.stopAutoRefresh();
+        return { success: false, message: 'Server API tidak aktif di hosting ini.' };
+      }
       if (res.status === 401) {
         this.stoppedForAuth = true;
         this.stopAutoRefresh();
@@ -240,7 +281,9 @@ class DbSyncService {
 
   async pushDirtyCollections(): Promise<{ success: boolean; message: string }> {
     this.bindMutationListener();
-    if (this.stoppedForAuth) return { success: false, message: 'Belum login.' };
+    if (this.stoppedForAuth || isGasSession() || this.staticHostDetected) {
+      return { success: false, message: this.isStaticHost() ? 'Mode Google Spreadsheet aktif.' : 'Belum login.' };
+    }
     if (this.dirtyCollections.size === 0) return { success: true, message: 'Tidak ada perubahan.' };
     if (this.inFlightPush) return { success: true, message: 'Perubahan sedang dikirim.' };
 
@@ -254,6 +297,11 @@ class DbSyncService {
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      if (isStaticHostResponse(res)) {
+        this.staticHostDetected = true;
+        this.stopAutoRefresh();
+        return { success: false, message: 'Server API tidak aktif di hosting ini.' };
+      }
       if (res.status === 401) {
         this.stoppedForAuth = true;
         this.stopAutoRefresh();
@@ -262,7 +310,7 @@ class DbSyncService {
       if (!res.ok) {
         // Re-mark failed batch so next manual save/push retries once
         batch.forEach((c) => this.dirtyCollections.add(c));
-        const data = await res.json().catch(() => ({}));
+        const data = isJsonResponse(res) ? await res.json().catch(() => ({})) : {};
         return { success: false, message: data.error || 'Gagal menyimpan data ke database.' };
       }
       this.lastStateDigest = '';
@@ -276,6 +324,11 @@ class DbSyncService {
   }
 
   async pushAll(): Promise<{ success: boolean; message: string }> {
+    // Wait for any in-flight mutation sync so callers can rely on DB rows existing immediately afterward
+    const waitStart = Date.now();
+    while (this.inFlightPush && Date.now() - waitStart < 5000) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
     ALL_COLLECTIONS.forEach((c) => this.dirtyCollections.add(c));
     return this.pushDirtyCollections();
   }
@@ -314,12 +367,21 @@ class DbSyncService {
     }, Math.max(1000, intervalMs));
   }
 
-  async checkAuthStatus(): Promise<{ hasUsers: boolean }> {
+  async checkAuthStatus(): Promise<{ hasUsers: boolean; hasPasswordUsers: boolean }> {
     const res = await fetch('/api/auth/status', { cache: 'no-store' });
+    if (isStaticHostResponse(res)) {
+      this.staticHostDetected = true;
+      throw new BackendUnavailableError();
+    }
     if (!res.ok) {
       throw new Error('Gagal memeriksa status akun.');
     }
-    return res.json();
+    const data = await res.json();
+    this.staticHostDetected = false;
+    return {
+      hasUsers: Boolean(data.hasUsers),
+      hasPasswordUsers: data.hasPasswordUsers !== undefined ? Boolean(data.hasPasswordUsers) : Boolean(data.hasUsers),
+    };
   }
 
   async bootstrapFirstAdmin(params: {
@@ -333,7 +395,11 @@ class DbSyncService {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
-    const data = await res.json().catch(() => ({}));
+    if (isStaticHostResponse(res)) {
+      this.staticHostDetected = true;
+      throw new BackendUnavailableError();
+    }
+    const data = isJsonResponse(res) ? await res.json().catch(() => ({})) : {};
     if (!res.ok) {
       throw new Error(data.error || 'Gagal membuat akun administrator pertama.');
     }
@@ -347,9 +413,16 @@ class DbSyncService {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
     });
-    const data = await res.json().catch(() => ({}));
+    if (isStaticHostResponse(res)) {
+      this.staticHostDetected = true;
+      throw new BackendUnavailableError();
+    }
+    const data = isJsonResponse(res) ? await res.json().catch(() => ({})) : {};
     if (!res.ok) {
       throw new Error(data.error || 'Username/NIP atau password tidak valid.');
+    }
+    if (!data.token || !data.user) {
+      throw new BackendUnavailableError('Respons login tidak valid dari server.');
     }
     this.stoppedForAuth = false;
     return { token: data.token as string, user: data.user as User };
@@ -360,7 +433,11 @@ class DbSyncService {
       method: 'POST',
       body: JSON.stringify({ oldPassword, newPassword }),
     });
-    const data = await res.json().catch(() => ({}));
+    if (isStaticHostResponse(res)) {
+      this.staticHostDetected = true;
+      throw new BackendUnavailableError();
+    }
+    const data = isJsonResponse(res) ? await res.json().catch(() => ({})) : {};
     if (!res.ok) {
       throw new Error(data.error || 'Gagal memperbarui password.');
     }
@@ -372,7 +449,11 @@ class DbSyncService {
       method: 'POST',
       body: JSON.stringify({ newPassword }),
     });
-    const data = await res.json().catch(() => ({}));
+    if (isStaticHostResponse(res)) {
+      this.staticHostDetected = true;
+      throw new BackendUnavailableError();
+    }
+    const data = isJsonResponse(res) ? await res.json().catch(() => ({})) : {};
     if (!res.ok) {
       throw new Error(data.error || 'Gagal memperbarui password pengguna.');
     }

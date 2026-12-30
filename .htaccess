@@ -13,6 +13,9 @@
   # 3. Biarkan index.php berjalan langsung tanpa di-rewrite
   RewriteRule ^index\.php$ - [L]
 
+  # 3b. Jangan rewrite rute /api/* ke HTML (kembalikan 404 jika server Node.js tidak aktif)
+  RewriteRule ^api(/|$) - [R=404,L]
+
   # 4. Tangani request aset dari sub-rute (misal /stok/assets/... atau /usulan/assets/...)
   RewriteCond %{DOCUMENT_ROOT}/assets/$2 -f
   RewriteRule ^(.*/)?assets/(.*)$ /assets/$2 [L]

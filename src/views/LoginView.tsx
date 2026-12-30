@@ -15,9 +15,11 @@ import {
   Eye,
   EyeOff,
   Mail,
+  Link2,
 } from 'lucide-react';
 import { signInWithGoogle, setSessionToken } from '../lib/firebase';
-import { dbSyncService } from '../services/dbSyncService';
+import { dbSyncService, BackendUnavailableError } from '../services/dbSyncService';
+import { gasService } from '../services/gasService';
 import { storageService } from '../services/storageService';
 import type { User as UserType } from '../types';
 
@@ -26,9 +28,16 @@ interface LoginViewProps {
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
+  const [authMode, setAuthMode] = useState<'checking' | 'server' | 'gas' | 'unconfigured'>('checking');
   const [hasUsers, setHasUsers] = useState<boolean | null>(null);
+  const [hasPasswordUsers, setHasPasswordUsers] = useState<boolean>(true);
   const [errorMessage, setErrorMessage] = useState('');
+  const [noticeMessage, setNoticeMessage] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+
+  // Inline GAS URL helper for Hostinger/GitHub static hosting
+  const [showGasConnect, setShowGasConnect] = useState(false);
+  const [gasUrlInput, setGasUrlInput] = useState('');
 
   // Login form state
   const [username, setUsername] = useState('');
@@ -42,23 +51,65 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
   const [setupPassword, setSetupPassword] = useState('');
   const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
 
+  const detectAuthBackend = async () => {
+    setAuthMode('checking');
+    setErrorMessage('');
+    setNoticeMessage('');
+    try {
+      const res = await dbSyncService.checkAuthStatus();
+      setAuthMode('server');
+      setHasUsers(res.hasUsers);
+      setHasPasswordUsers(res.hasPasswordUsers);
+      if (res.hasUsers && !res.hasPasswordUsers) {
+        setNoticeMessage(
+          'Akun yang terdaftar saat ini masuk melalui Google dan belum memiliki kata sandi. Klik "Masuk dengan Akun Google" di bawah, lalu atur kata sandi di menu Manajemen Pengguna.'
+        );
+      }
+      return;
+    } catch (err) {
+      if (!(err instanceof BackendUnavailableError)) {
+        // Server exists but temporarily errored
+        setAuthMode('server');
+        setHasUsers(true);
+        setHasPasswordUsers(true);
+        return;
+      }
+    }
+
+    // Static hosting (GitHub / Hostinger shared hosting): use Google Apps Script v3.1
+    const gasCfg = await gasService.ensureConfigLoaded();
+    setGasUrlInput(gasCfg.webAppUrl || '');
+    const gasStatus = await gasService.checkAuthStatus();
+    if (gasStatus.supported) {
+      setAuthMode('gas');
+      setHasUsers(gasStatus.hasUsers);
+      setHasPasswordUsers(gasStatus.hasPasswordUsers);
+      if (gasStatus.hasUsers && !gasStatus.hasPasswordUsers) {
+        setNoticeMessage(
+          'Belum ada akun yang memiliki kata sandi di Google Spreadsheet. Gunakan menu "SI JAJUL → Atur Password Akun Pengguna" di Spreadsheet Anda atau masuk dengan Akun Google.'
+        );
+      }
+    } else {
+      setAuthMode('unconfigured');
+      setHasUsers(true);
+      setHasPasswordUsers(false);
+      setNoticeMessage(
+        gasStatus.message ||
+          'Login username/password di Hostinger memerlukan koneksi Google Apps Script (Code.gs v3.1) yang aktif.'
+      );
+    }
+  };
+
   useEffect(() => {
-    let mounted = true;
-    dbSyncService
-      .checkAuthStatus()
-      .then((res) => {
-        if (mounted) setHasUsers(res.hasUsers);
-      })
-      .catch(() => {
-        if (mounted) setHasUsers(true);
-      });
-    return () => {
-      mounted = false;
-    };
+    void detectAuthBackend();
   }, []);
 
-  const finishAuthenticatedSession = async (user: UserType) => {
-    await dbSyncService.pullState(true);
+  const finishAuthenticatedSession = async (user: UserType, viaGas: boolean) => {
+    if (viaGas) {
+      await gasService.syncAllFromSheets().catch(() => {});
+    } else if (!dbSyncService.isStaticHost()) {
+      await dbSyncService.pullState(true);
+    }
     storageService.setCurrentUser(user);
     onLoginSuccess(user);
   };
@@ -75,11 +126,58 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
 
     setIsLoading(true);
     try {
-      const { token, user } = await dbSyncService.loginWithPassword(cleanUser, password);
-      setSessionToken(token);
-      await finishAuthenticatedSession(user);
+      if (authMode === 'gas' || authMode === 'unconfigured') {
+        const { token, user } = await gasService.loginWithPassword(cleanUser, password);
+        setSessionToken(token);
+        await finishAuthenticatedSession(user, true);
+        return;
+      }
+
+      try {
+        const { token, user } = await dbSyncService.loginWithPassword(cleanUser, password);
+        setSessionToken(token);
+        await finishAuthenticatedSession(user, false);
+      } catch (serverErr) {
+        if (serverErr instanceof BackendUnavailableError) {
+          const { token, user } = await gasService.loginWithPassword(cleanUser, password);
+          setAuthMode('gas');
+          setSessionToken(token);
+          await finishAuthenticatedSession(user, true);
+          return;
+        }
+        throw serverErr;
+      }
     } catch (err: any) {
       setErrorMessage(err?.message || 'Username/NIP atau password tidak sesuai.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleConnectGas = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage('');
+    const trimmed = gasUrlInput.trim();
+    if (!trimmed) {
+      setErrorMessage('Masukkan URL Web App Google Apps Script (berakhiran /exec).');
+      return;
+    }
+    setIsLoading(true);
+    try {
+      gasService.saveConfig({ webAppUrl: trimmed });
+      const status = await gasService.checkAuthStatus();
+      if (!status.supported) {
+        setErrorMessage(
+          status.message ||
+            'URL merespons tetapi belum mendukung login v3.1. Perbarui Code.gs di Apps Script lalu deploy ulang versi baru.'
+        );
+        return;
+      }
+      setAuthMode('gas');
+      setHasUsers(status.hasUsers);
+      setHasPasswordUsers(status.hasPasswordUsers);
+      setShowGasConnect(false);
+      setNoticeMessage('Berhasil terhubung ke Google Apps Script. Silakan masuk dengan akun Anda.');
     } finally {
       setIsLoading(false);
     }
@@ -108,15 +206,25 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
 
     setIsLoading(true);
     try {
-      const { token, user } = await dbSyncService.bootstrapFirstAdmin({
+      const payload = {
         username: setupUsername.trim(),
         nama: setupNama.trim(),
         email: setupEmail.trim() || undefined,
         password: setupPassword,
-      });
-      setSessionToken(token);
-      setHasUsers(true);
-      await finishAuthenticatedSession(user);
+      };
+      if (authMode === 'gas') {
+        const { token, user } = await gasService.bootstrapFirstAdmin(payload);
+        setSessionToken(token);
+        setHasUsers(true);
+        setHasPasswordUsers(true);
+        await finishAuthenticatedSession(user, true);
+      } else {
+        const { token, user } = await dbSyncService.bootstrapFirstAdmin(payload);
+        setSessionToken(token);
+        setHasUsers(true);
+        setHasPasswordUsers(true);
+        await finishAuthenticatedSession(user, false);
+      }
     } catch (err: any) {
       setErrorMessage(err?.message || 'Gagal membuat akun administrator pertama.');
     } finally {
@@ -129,13 +237,34 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
     setIsLoading(true);
     try {
       setSessionToken(null);
-      await signInWithGoogle();
-      const user = await dbSyncService.fetchCurrentUser();
-      if (!user) {
-        setErrorMessage('Gagal memuat profil akun setelah masuk. Silakan coba lagi.');
-        return;
+      const cred = await signInWithGoogle();
+      try {
+        const user = await dbSyncService.fetchCurrentUser();
+        if (!user) {
+          setErrorMessage('Gagal memuat profil akun setelah masuk. Silakan coba lagi.');
+          return;
+        }
+        await finishAuthenticatedSession(user, false);
+      } catch (err) {
+        if (err instanceof BackendUnavailableError) {
+          // Static host fallback using verified Firebase Google profile
+          const fbUser = cred.user;
+          const fallbackUser: UserType = {
+            id: `USR-${fbUser.uid.slice(0, 12)}`,
+            username: (fbUser.email || fbUser.uid).split('@')[0].toLowerCase(),
+            nama: fbUser.displayName || fbUser.email?.split('@')[0] || 'Pengguna Google',
+            email: fbUser.email || undefined,
+            jabatan: 'Pegawai',
+            unitKerja: 'Puskesmas Kepulauan Seribu Selatan',
+            tempatTugas: 'Puskesmas Kepulauan Seribu Selatan',
+            role: 'PEGAWAI',
+            statusAktif: true,
+          };
+          await finishAuthenticatedSession(fallbackUser, true);
+          return;
+        }
+        throw err;
       }
-      await finishAuthenticatedSession(user);
     } catch (err: any) {
       const code = err?.code || '';
       if (code === 'auth/popup-closed-by-user') {
@@ -234,7 +363,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         {/* Right Side: Username/Password Login or First-Run Admin Setup */}
         <div className="lg:col-span-7 p-6 sm:p-10 bg-slate-900 flex flex-col justify-between">
           <div className="flex-1 flex flex-col justify-center">
-            {hasUsers === null ? (
+            {authMode === 'checking' || hasUsers === null ? (
               <div className="py-12 flex items-center justify-center gap-2.5 text-slate-400 text-sm">
                 <Loader2 className="w-5 h-5 animate-spin text-teal-400" />
                 <span>Menyiapkan halaman masuk...</span>
@@ -360,6 +489,49 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
                     Masukkan Username / NIP dan Kata Sandi akun Anda untuk mengakses sistem.
                   </p>
                 </div>
+
+                {noticeMessage && !errorMessage && (
+                  <div className="mb-4 p-3.5 bg-amber-950/70 border border-amber-700/70 text-amber-200 rounded-xl text-xs flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
+                    <div className="flex-1 leading-relaxed">
+                      <div className="font-medium">{noticeMessage}</div>
+                      {authMode === 'unconfigured' && (
+                        <button
+                          type="button"
+                          onClick={() => setShowGasConnect((v) => !v)}
+                          className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-300 hover:text-amber-100 underline cursor-pointer"
+                        >
+                          <Link2 className="w-3.5 h-3.5" />
+                          <span>{showGasConnect ? 'Sembunyikan Pengaturan URL Apps Script' : 'Hubungkan URL Google Apps Script'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {showGasConnect && (
+                  <form onSubmit={handleConnectGas} className="mb-4 p-3.5 bg-slate-950 border border-slate-700 rounded-xl space-y-2.5">
+                    <label className="block text-[11px] font-bold text-slate-300">
+                      URL Web App Google Apps Script (berakhiran /exec)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="url"
+                        value={gasUrlInput}
+                        onChange={(e) => setGasUrlInput(e.target.value)}
+                        placeholder="https://script.google.com/macros/s/.../exec"
+                        className="flex-1 px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-teal-500"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isLoading}
+                        className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-lg text-xs font-bold cursor-pointer disabled:opacity-60"
+                      >
+                        Hubungkan
+                      </button>
+                    </div>
+                  </form>
+                )}
 
                 {errorMessage && (
                   <div className="mb-4 p-3.5 bg-rose-950/80 border border-rose-700/80 text-rose-200 rounded-xl text-xs flex items-start gap-2.5">

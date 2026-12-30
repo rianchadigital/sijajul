@@ -253,8 +253,9 @@ class StorageService {
 
       const cleanUsername = (u.username || (u.nip ? u.nip : u.nama.toLowerCase().replace(/\s+/g, '_').slice(0, 15))).trim().toLowerCase();
 
+      const { password: _strippedPassword, ...safeUserObj } = u as User & { password?: string };
       uniqueUsers.push({
-        ...u,
+        ...safeUserObj,
         id: cleanId,
         username: cleanUsername,
         telepon: u.telepon || (u as any).noHp || '',
@@ -365,9 +366,23 @@ class StorageService {
     rows: any[], 
     currentUser?: User, 
     replaceAll = false
-  ): { success: boolean; importedCount: number; updatedCount: number; message: string; users: User[] } {
+  ): {
+    success: boolean;
+    importedCount: number;
+    updatedCount: number;
+    message: string;
+    users: User[];
+    passwordsToSync: { userId: string; password: string }[];
+  } {
     if (!rows || !Array.isArray(rows) || rows.length === 0) {
-      return { success: false, importedCount: 0, updatedCount: 0, message: 'Tidak ada baris data pengguna yang valid.', users: this.getUsers() };
+      return {
+        success: false,
+        importedCount: 0,
+        updatedCount: 0,
+        message: 'Tidak ada baris data pengguna yang valid.',
+        users: this.getUsers(),
+        passwordsToSync: [],
+      };
     }
 
     // Jika replaceAll = true, bersihkan semua akun lokal mock/lama dan ganti hanya dengan data spreadsheet
@@ -375,6 +390,7 @@ class StorageService {
     const warehouses = this.getWarehouses();
     let importedCount = 0;
     let updatedCount = 0;
+    const passwordsToSync: { userId: string; password: string }[] = [];
 
     rows.forEach((row, idx) => {
       // Support object format (Google Sheets readTable) or array format
@@ -507,7 +523,8 @@ class StorageService {
           email: email || existingUsers[existingIdx].email
         };
         if (passwordRaw && passwordRaw.length >= 6) {
-          updated.password = passwordRaw;
+          passwordsToSync.push({ userId: updated.id, password: passwordRaw });
+          updated.hasPassword = true;
         }
         existingUsers[existingIdx] = updated;
         updatedCount++;
@@ -532,12 +549,15 @@ class StorageService {
           gudangNama,
           role,
           username: cleanUsername,
-          ...(passwordRaw && passwordRaw.length >= 6 ? { password: passwordRaw } : {}),
+          hasPassword: Boolean(passwordRaw && passwordRaw.length >= 6),
           statusAktif,
           telepon: noHp,
           noHp,
           email: email || undefined
         };
+        if (passwordRaw && passwordRaw.length >= 6) {
+          passwordsToSync.push({ userId: newId, password: passwordRaw });
+        }
         existingUsers.push(newUser);
         importedCount++;
       }
@@ -547,10 +567,11 @@ class StorageService {
 
     const performer = currentUser?.nama || this.getCurrentUser()?.nama || 'Super Admin';
     const performerRole = currentUser?.role || this.getCurrentUser()?.role || 'ADMIN';
+    const passCount = passwordsToSync.length;
     this.recordAuditLog(
       'IMPORT_USERS',
       'MASTER_USER',
-      `Import / Sinkronisasi data pegawai dari Spreadsheet: ${importedCount} akun baru dibuat, ${updatedCount} akun diperbarui. Password default: 123456`,
+      `Import / Sinkronisasi data pegawai: ${importedCount} akun baru dibuat, ${updatedCount} akun diperbarui (${passCount} akun menyertakan password).`,
       performer,
       performerRole
     );
@@ -559,8 +580,11 @@ class StorageService {
       success: true,
       importedCount,
       updatedCount,
-      message: `Berhasil memproses data pegawai! Ditambahkan ${importedCount} akun baru dan diperbarui ${updatedCount} akun. Pegawai sekarang dapat langsung login dengan username masing-masing dan password default "123456".`,
-      users: existingUsers
+      message: passCount > 0
+        ? `Berhasil memproses data pegawai! ${importedCount} akun baru dan ${updatedCount} akun diperbarui (${passCount} password dikirim untuk dienkripsi di server).`
+        : `Berhasil memproses data pegawai! ${importedCount} akun baru dan ${updatedCount} akun diperbarui. Untuk akun yang belum memiliki password, klik tombol Reset Password agar bisa login.`,
+      users: existingUsers,
+      passwordsToSync,
     };
   }
 

@@ -11,6 +11,7 @@ import {
   upsertAuthUser,
   getUserByUid,
   hasAnyUser,
+  hasAnyPasswordUser,
   findUserForLogin,
   bootstrapFirstAdmin,
   updateUserPasswordHashById,
@@ -66,12 +67,15 @@ async function startServer() {
 
   app.use(express.json({ limit: '10mb' }));
 
-  // Check whether any user exists yet (boolean only, no user data exposed)
+  // Check whether any user / password-enabled user exists yet (booleans only, no user data exposed)
   app.get('/api/auth/status', async (_req, res) => {
     try {
-      const initialized = await hasAnyUser();
+      const [initialized, hasPassword] = await Promise.all([
+        hasAnyUser(),
+        hasAnyPasswordUser(),
+      ]);
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ hasUsers: initialized });
+      res.json({ hasUsers: initialized, hasPasswordUsers: hasPassword });
     } catch (error) {
       console.error('GET /api/auth/status error:', error);
       res.status(500).json({ error: 'Gagal memeriksa status akun.' });
@@ -143,8 +147,15 @@ async function startServer() {
       }
 
       const user = await findUserForLogin(identifier);
-      if (!user || !user.passwordHash) {
+      if (!user) {
         res.status(401).json({ error: 'Username/NIP atau password tidak valid.' });
+        return;
+      }
+
+      if (!user.passwordHash) {
+        res.status(401).json({
+          error: 'Akun ini belum memiliki kata sandi. Masuk dengan Akun Google (atau minta Admin mengatur kata sandi) di menu Manajemen Pengguna.',
+        });
         return;
       }
 

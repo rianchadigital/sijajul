@@ -3,7 +3,8 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { PanelLeftOpen, Loader2 } from 'lucide-react';
 import { auth, logOut, hasActiveSessionToken } from './lib/firebase';
 import { storageService } from './services/storageService';
-import { dbSyncService } from './services/dbSyncService';
+import { dbSyncService, BackendUnavailableError } from './services/dbSyncService';
+import { gasService } from './services/gasService';
 import { User } from './types';
 
 // Layout Components
@@ -132,8 +133,29 @@ export default function App() {
           setCurrentUser(null);
         }
       } catch (err) {
-        console.error('Auth bootstrap error:', err);
-        setCurrentUser(storageService.getCurrentUser());
+        if (err instanceof BackendUnavailableError) {
+          const cached = storageService.getCurrentUser();
+          const fallbackUser: User = cached || {
+            id: `USR-${fbUser.uid.slice(0, 12)}`,
+            username: (fbUser.email || fbUser.uid).split('@')[0].toLowerCase(),
+            nama: fbUser.displayName || fbUser.email?.split('@')[0] || 'Pengguna Google',
+            email: fbUser.email || undefined,
+            jabatan: 'Pegawai',
+            unitKerja: 'Puskesmas Kepulauan Seribu Selatan',
+            tempatTugas: 'Puskesmas Kepulauan Seribu Selatan',
+            role: 'PEGAWAI',
+            statusAktif: true,
+          };
+          setCurrentUser(fallbackUser);
+          void gasService.syncAllFromSheets().then(() => {
+            if (!active) return;
+            refreshBadgesAndStats();
+            setSyncVersion((v) => v + 1);
+          });
+        } else {
+          console.error('Auth bootstrap error:', err);
+          setCurrentUser(storageService.getCurrentUser());
+        }
       } finally {
         if (active) setAuthReady(true);
       }
@@ -205,10 +227,12 @@ export default function App() {
           setCurrentUser(u);
           setActiveView('dashboard');
           refreshBadgesAndStats();
-          dbSyncService.startAutoRefresh(1000, () => {
-            refreshBadgesAndStats();
-            setSyncVersion((v) => v + 1);
-          });
+          if (!dbSyncService.isStaticHost()) {
+            dbSyncService.startAutoRefresh(1000, () => {
+              refreshBadgesAndStats();
+              setSyncVersion((v) => v + 1);
+            });
+          }
         }}
       />
     );

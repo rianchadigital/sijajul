@@ -188,23 +188,44 @@ export async function hasActiveSuperAdminWithPassword(): Promise<boolean> {
   }
 }
 
+let ensurePasswordColDone = false;
+export async function ensurePasswordHashColumn(): Promise<void> {
+  if (ensurePasswordColDone) return;
+  try {
+    await db.execute(sql`ALTER TABLE IF EXISTS "users" ADD COLUMN IF NOT EXISTS "password_hash" text`);
+    ensurePasswordColDone = true;
+  } catch (error) {
+    // Do not permanently cache failures; caller will handle/report DB errors
+    console.warn('ensurePasswordHashColumn check warning:', error);
+  }
+}
+
 export async function ensureEnvSuperAdmin(params: {
   username: string;
   passwordHash: string;
 }) {
   const cleanUsername = params.username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '') || 'superadmin';
   const email = `${cleanUsername}@puskesmas.local`;
+  const id = 'USR-SUPERADMIN';
+  const uid = `local:superadmin-${cleanUsername}`;
   try {
     const existing = await db
       .select()
       .from(users)
-      .where(sql`LOWER(TRIM(${users.username})) = ${cleanUsername}`)
+      .where(
+        or(
+          sql`LOWER(TRIM(${users.username})) = ${cleanUsername}`,
+          eq(users.uid, uid),
+          eq(users.id, id)
+        )
+      )
       .limit(1);
 
     if (existing[0]) {
       const [updated] = await db
         .update(users)
         .set({
+          username: cleanUsername,
           role: 'ADMIN',
           statusAktif: true,
           jabatan: existing[0].jabatan || 'Super Admin Sistem',
@@ -216,8 +237,6 @@ export async function ensureEnvSuperAdmin(params: {
       return updated;
     }
 
-    const id = 'USR-SUPERADMIN';
-    const uid = `local:superadmin-${cleanUsername}`;
     const [created] = await db
       .insert(users)
       .values({
@@ -236,16 +255,6 @@ export async function ensureEnvSuperAdmin(params: {
         statusAktif: true,
         telepon: '',
         passwordHash: params.passwordHash,
-      })
-      .onConflictDoUpdate({
-        target: users.id,
-        set: {
-          username: cleanUsername,
-          role: 'ADMIN',
-          statusAktif: true,
-          passwordHash: params.passwordHash,
-          updatedAt: new Date(),
-        },
       })
       .returning();
 

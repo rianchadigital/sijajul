@@ -4,15 +4,13 @@ import {
   CheckCircle2, AlertCircle, Copy, Check, Download, Upload, RotateCcw, 
   FileCode2, MessageSquare, Send, Bot, 
   Sparkles, Image as ImageIcon, Trash2, Eye, ShieldCheck, 
-  Layers, Rocket, Server, Globe, ExternalLink, Link2, Database
+  Layers, Rocket, Server, Globe, ExternalLink, Link2
 } from 'lucide-react';
 import { storageService } from '../services/storageService';
 import { gasService } from '../services/gasService';
-import { dbSyncService } from '../services/dbSyncService';
 import { WhatsappBotService } from '../services/whatsappBotService';
 import { User, GasConfig, WhatsappConfig, AppLogoConfig, BotChatMessage } from '../types';
 import { KopSurat } from '../components/common/KopSurat';
-import { SupabaseSqlEditorTab } from '../components/settings/SupabaseSqlEditorTab';
 import { GOOGLE_APPS_SCRIPT_CODE } from '../data/gasCode';
 import { 
   DEFAULT_DRIVE_ASSET_ID, 
@@ -30,7 +28,7 @@ interface SettingsViewProps {
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _currentUser, onRefreshAll }) => {
-  const [activeTab, setActiveTab] = useState<'GAS_CONFIG' | 'LOGO_CONFIG' | 'WHATSAPP_BOT' | 'SCRIPT_CODE' | 'HOSTINGER_DEPLOY' | 'SQL_EDITOR' | 'BACKUP'>('GAS_CONFIG');
+  const [activeTab, setActiveTab] = useState<'GAS_CONFIG' | 'LOGO_CONFIG' | 'WHATSAPP_BOT' | 'SCRIPT_CODE' | 'HOSTINGER_DEPLOY' | 'BACKUP'>('GAS_CONFIG');
   
   // Feedback Banner / Toast State
   const [actionFeedback, setActionFeedback] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
@@ -718,7 +716,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
   const handleResetData = async () => {
     setIsClearingDemo(true);
     try {
-      const res = await dbSyncService.resetDatabaseEmpty();
+      const res = await gasService.resetDatabaseEmpty();
       onRefreshAll();
       setWaConfig(storageService.getWhatsappConfig());
       setLogoConfig(storageService.getLogoConfig());
@@ -846,18 +844,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
         >
           <Rocket className="w-4 h-4 text-indigo-600" />
           Deploy Hostinger
-        </button>
-
-        <button
-          onClick={() => setActiveTab('SQL_EDITOR')}
-          className={`flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-colors cursor-pointer ${
-            activeTab === 'SQL_EDITOR'
-              ? 'border-emerald-700 text-emerald-900 bg-emerald-50/50 rounded-t-xl'
-              : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
-          }`}
-        >
-          <Database className="w-4 h-4 text-emerald-700" />
-          SQL Editor &amp; Supabase
         </button>
 
         <button
@@ -2457,11 +2443,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser: _curren
             </div>
           </div>
         </div>
-      )}
-
-      {/* TAB: SQL EDITOR & SUPABASE */}
-      {activeTab === 'SQL_EDITOR' && (
-        <SupabaseSqlEditorTab />
       )}
 
       {/* TAB 5: BACKUP & RESTORE */}

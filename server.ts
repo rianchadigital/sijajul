@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
@@ -14,6 +15,7 @@ import {
   hasAnyUser,
   hasAnyPasswordUser,
   hasActiveSuperAdminWithPassword,
+  ensurePasswordHashColumn,
   ensureEnvSuperAdmin,
   setupFirstSuperAdmin,
   findUserForLogin,
@@ -24,7 +26,7 @@ import {
   type DbRole,
   type SyncPayload,
 } from './src/db/repository.ts';
-import { testDatabaseConnection } from './src/db/index.ts';
+import { getDbConfigIssue, testDatabaseConnection } from './src/db/index.ts';
 
 function safeStringEqual(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a).digest();
@@ -37,6 +39,59 @@ function getEnvSuperAdmin() {
   if (!pass) return null;
   const user = (process.env['SUPER_ADMIN_USERNAME'] || 'superadmin').trim().toLowerCase() || 'superadmin';
   return { username: user, password: pass };
+}
+
+function extractPgErrorCode(error: unknown): string {
+  let current: unknown = error;
+  for (let i = 0; i < 4 && current && typeof current === 'object'; i++) {
+    const rec = current as { code?: unknown; cause?: unknown };
+    if (typeof rec.code === 'string' && rec.code) return rec.code;
+    current = rec.cause;
+  }
+  return '';
+}
+
+function classifyDbError(error: unknown, fallbackMessage: string): { status: number; code: string; error: string } {
+  const configIssue = getDbConfigIssue();
+  if (configIssue) {
+    return { status: 503, code: configIssue.code, error: configIssue.message };
+  }
+  const pgCode = extractPgErrorCode(error);
+  if (pgCode === '42P01') {
+    return {
+      status: 503,
+      code: 'DB_SCHEMA_MISSING',
+      error: 'Tabel pengguna belum tersedia di database hosting. Pastikan migrasi skema database sudah dijalankan.',
+    };
+  }
+  if (pgCode === '42703') {
+    return {
+      status: 503,
+      code: 'DB_COLUMN_MISSING',
+      error: 'Struktur tabel pengguna di database hosting belum terbaru. Perbarui skema database terlebih dahulu.',
+    };
+  }
+  if (
+    pgCode === '28P01' ||
+    pgCode === '28000' ||
+    pgCode === 'ECONNREFUSED' ||
+    pgCode === 'ENOTFOUND' ||
+    pgCode === 'ETIMEDOUT' ||
+    pgCode === 'EHOSTUNREACH' ||
+    pgCode === '57P03' ||
+    pgCode === '08006' ||
+    pgCode === '08001' ||
+    pgCode === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+    pgCode === 'DEPTH_ZERO_SELF_SIGNED_CERT'
+  ) {
+    return {
+      status: 503,
+      code: 'DB_CONNECTION_ERROR',
+      error:
+        'Server hosting tidak dapat terhubung ke database. Periksa pengaturan SUPABASE_DB_URL / DATABASE_URL (gunakan Session pooler) atau akses jaringan database.',
+    };
+  }
+  return { status: 500, code: 'AUTH_ERROR', error: fallbackMessage };
 }
 
 const __filename = fileURLToPath(import.meta.url);
@@ -86,6 +141,13 @@ async function startServer() {
   // Check whether any user / password-enabled Super Admin exists yet (booleans only, no user data exposed)
   app.get('/api/auth/status', async (_req, res) => {
     try {
+      const configIssue = getDbConfigIssue();
+      if (configIssue) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(503).json({ code: configIssue.code, error: configIssue.message });
+        return;
+      }
+      await ensurePasswordHashColumn();
       const envAdmin = getEnvSuperAdmin();
       const [initialized, hasPassword, hasDbSuperAdmin] = await Promise.all([
         hasAnyUser(),
@@ -100,17 +162,24 @@ async function startServer() {
       });
     } catch (error) {
       console.error('GET /api/auth/status error:', error);
-      res.status(500).json({ error: 'Gagal memeriksa status akun.' });
+      const mapped = classifyDbError(error, 'Gagal memeriksa status akun.');
+      res.status(mapped.status).json({ code: mapped.code, error: mapped.error });
     }
   });
 
   // One-time first-run Super Admin setup (locks permanently once any active ADMIN has a password or SUPER_ADMIN_PASSWORD env is set)
   const handleSuperAdminSetup = async (req: express.Request, res: express.Response) => {
     try {
+      const configIssue = getDbConfigIssue();
+      if (configIssue) {
+        res.status(503).json({ code: configIssue.code, error: configIssue.message });
+        return;
+      }
       if (getEnvSuperAdmin()) {
         res.status(409).json({ error: 'Akun Super Admin sudah dikonfigurasi melalui Secrets server. Silakan masuk melalui formulir login.' });
         return;
       }
+      await ensurePasswordHashColumn();
 
       const { username, nama, email, password } = req.body || {};
       const cleanUsername = String(username || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
@@ -157,7 +226,8 @@ async function startServer() {
       });
     } catch (error) {
       console.error('POST /api/auth/setup-super-admin error:', error);
-      res.status(500).json({ error: 'Gagal membuat akun Super Admin pertama.' });
+      const mapped = classifyDbError(error, 'Gagal membuat akun Super Admin pertama.');
+      res.status(mapped.status).json({ code: mapped.code, error: mapped.error });
     }
   };
 
@@ -167,6 +237,12 @@ async function startServer() {
   // Username / NIP / Email + Password Login (server-side scrypt verification + env SUPER_ADMIN override)
   app.post('/api/auth/login', async (req, res) => {
     try {
+      const configIssue = getDbConfigIssue();
+      if (configIssue) {
+        res.status(503).json({ code: configIssue.code, error: configIssue.message });
+        return;
+      }
+
       const { username, password } = req.body || {};
       const identifier = String(username || '').trim();
       const rawPassword = String(password || '');
@@ -175,6 +251,8 @@ async function startServer() {
         res.status(400).json({ error: 'Username/NIP dan password wajib diisi.' });
         return;
       }
+
+      await ensurePasswordHashColumn();
 
       // Configured process.env SUPER_ADMIN_PASSWORD always takes precedence for the Super Admin account
       const envAdmin = getEnvSuperAdmin();
@@ -236,7 +314,8 @@ async function startServer() {
       });
     } catch (error) {
       console.error('POST /api/auth/login error:', error);
-      res.status(500).json({ error: 'Gagal memverifikasi login.' });
+      const mapped = classifyDbError(error, 'Gagal memverifikasi login.');
+      res.status(mapped.status).json({ code: mapped.code, error: mapped.error });
     }
   });
 

@@ -8,7 +8,6 @@ import {
   FileSpreadsheet, Download, FileUp, Table, X
 } from 'lucide-react';
 import { storageService } from '../services/storageService';
-import { dbSyncService } from '../services/dbSyncService';
 import { gasService } from '../services/gasService';
 import { User, Warehouse, Role } from '../types';
 
@@ -106,9 +105,7 @@ export const MasterUserView: React.FC<MasterUserViewProps> = ({ currentUser, onS
     setIsRefreshing(true);
     setSyncFeedback(null);
     try {
-      const pullRes = dbSyncService.isStaticHost()
-        ? await gasService.syncAllFromSheets()
-        : await dbSyncService.pullState(true);
+      const pullRes = await gasService.syncAllFromSheets();
       loadData();
       setSyncFeedback({
         type: pullRes.success ? 'success' : 'error',
@@ -359,21 +356,14 @@ export const MasterUserView: React.FC<MasterUserViewProps> = ({ currentUser, onS
     setIsImporting(true);
     try {
       const res = storageService.importUsersFromSpreadsheetRows(parsedPreviewUsers, currentUser || undefined);
-      const isStatic = dbSyncService.isStaticHost();
-
-      if (isStatic) {
-        await gasService.pushToSheets();
-        for (const entry of res.passwordsToSync) {
-          await gasService.setUserPassword(entry.userId, entry.password);
-        }
-        await gasService.syncAllFromSheets();
-      } else {
-        await dbSyncService.pushAll();
-        for (const entry of res.passwordsToSync) {
-          await dbSyncService.setUserPasswordByAdmin(entry.userId, entry.password);
-        }
-        await dbSyncService.pullState(true);
+      const pushRes = await gasService.pushToSheets();
+      if (!pushRes.success) {
+        throw new Error(pushRes.message || 'Gagal menyimpan data pengguna ke Google Spreadsheet.');
       }
+      for (const entry of res.passwordsToSync) {
+        await gasService.setUserPassword(entry.userId, entry.password);
+      }
+      await gasService.syncAllFromSheets();
 
       loadData();
       setSyncFeedback({
@@ -493,29 +483,17 @@ export const MasterUserView: React.FC<MasterUserViewProps> = ({ currentUser, onS
     setSavingUser(true);
     try {
       storageService.saveUser(userData, currentUser?.nama || 'Administrator');
-      const isStatic = dbSyncService.isStaticHost();
-
-      if (isStatic) {
-        const pushRes = await gasService.pushToSheets();
-        if (!pushRes.success) {
-          throw new Error(pushRes.message || 'Gagal menyimpan pengguna ke Google Spreadsheet.');
-        }
-        if (trimmedPassword.length >= 6) {
-          const pwRes = await gasService.setUserPassword(userId, trimmedPassword);
-          if (!pwRes.success) {
-            throw new Error(pwRes.message || 'Gagal menyimpan password di Google Spreadsheet.');
-          }
-        }
-        await gasService.syncAllFromSheets();
-      } else {
-        await dbSyncService.pushAll();
-
-        if (trimmedPassword.length >= 6) {
-          await dbSyncService.setUserPasswordByAdmin(userId, trimmedPassword);
-        }
-
-        await dbSyncService.pullState(true);
+      const pushRes = await gasService.pushToSheets();
+      if (!pushRes.success) {
+        throw new Error(pushRes.message || 'Gagal menyimpan pengguna ke Google Spreadsheet.');
       }
+      if (trimmedPassword.length >= 6) {
+        const pwRes = await gasService.setUserPassword(userId, trimmedPassword);
+        if (!pwRes.success) {
+          throw new Error(pwRes.message || 'Gagal menyimpan password di Google Spreadsheet.');
+        }
+      }
+      await gasService.syncAllFromSheets();
 
       setShowModal(false);
       loadData();
@@ -554,16 +532,11 @@ export const MasterUserView: React.FC<MasterUserViewProps> = ({ currentUser, onS
 
     setResettingPassword(true);
     try {
-      if (dbSyncService.isStaticHost()) {
-        const res = await gasService.setUserPassword(resetModalUser.id, trimmed);
-        if (!res.success) {
-          throw new Error(res.message || 'Gagal memperbarui kata sandi di Google Spreadsheet.');
-        }
-        await gasService.syncAllFromSheets();
-      } else {
-        await dbSyncService.setUserPasswordByAdmin(resetModalUser.id, trimmed);
-        await dbSyncService.pullState(true);
+      const res = await gasService.setUserPassword(resetModalUser.id, trimmed);
+      if (!res.success) {
+        throw new Error(res.message || 'Gagal memperbarui kata sandi di Google Spreadsheet.');
       }
+      await gasService.syncAllFromSheets();
       setResetSuccessData({ user: resetModalUser, assignedPass: trimmed });
       loadData();
     } catch (err) {
@@ -609,13 +582,8 @@ export const MasterUserView: React.FC<MasterUserViewProps> = ({ currentUser, onS
 
     setChangingOwnPass(true);
     try {
-      if (dbSyncService.isStaticHost()) {
-        await gasService.changeOwnPassword(oldPassword, newPassword);
-        await gasService.syncAllFromSheets();
-      } else {
-        await dbSyncService.changeOwnPassword(oldPassword, newPassword);
-        await dbSyncService.pullState(true);
-      }
+      await gasService.changeOwnPassword(oldPassword, newPassword);
+      await gasService.syncAllFromSheets();
       loadData();
       setOwnPassSuccess('Kata sandi Anda berhasil diperbarui di server.');
       setTimeout(() => {
@@ -635,13 +603,8 @@ export const MasterUserView: React.FC<MasterUserViewProps> = ({ currentUser, onS
   const handleConfirmDelete = async () => {
     if (!deleteConfirmUser) return;
     storageService.deleteUser(deleteConfirmUser.id);
-    if (dbSyncService.isStaticHost()) {
-      await gasService.pushToSheets();
-      await gasService.syncAllFromSheets();
-    } else {
-      await dbSyncService.pushAll();
-      await dbSyncService.pullState(true);
-    }
+    await gasService.pushToSheets();
+    await gasService.syncAllFromSheets();
     loadData();
     setSyncFeedback({
       type: 'info',

@@ -1,5 +1,4 @@
 import { getSessionToken } from '../lib/firebase';
-import { dbSyncService } from './dbSyncService';
 import { storageService } from './storageService';
 import type { AppLogoConfig, GasConfig, GoogleSheetsConfig, Item, User } from '../types';
 
@@ -19,6 +18,33 @@ function isValidGasUrl(url: string): boolean {
 
 class GasService {
   private globalConfigLoaded = false;
+  private mutationListenerBound = false;
+  private pushTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private inFlightPush = false;
+  private inFlightPull = false;
+  private pendingPush = false;
+  private lastStateDigest = '';
+  private lastPullFailedAt = 0;
+
+  private bindMutationListener() {
+    if (typeof window === 'undefined' || this.mutationListenerBound) return;
+    this.mutationListenerBound = true;
+    window.addEventListener('sijajul_data_mutated', () => {
+      this.scheduleAutoPush();
+    });
+  }
+
+  private scheduleAutoPush(delayMs = 800) {
+    this.pendingPush = true;
+    if (this.pushTimer) clearTimeout(this.pushTimer);
+    this.pushTimer = setTimeout(() => {
+      this.pushTimer = null;
+      if (this.inFlightPush || !this.pendingPush) return;
+      this.pendingPush = false;
+      void this.pushToSheets();
+    }, delayMs);
+  }
 
   async ensureConfigLoaded(): Promise<GasConfig> {
     const current = this.getConfig();
@@ -115,7 +141,7 @@ class GasService {
   }
 
   async testConnection(url?: string): Promise<{ success: boolean; message: string }> {
-    const cfg = this.getConfig();
+    const cfg = await this.ensureConfigLoaded();
     const targetUrl = (url || cfg.webAppUrl || '').trim();
     if (!targetUrl) {
       return { success: false, message: 'Masukkan URL Web App Google Apps Script (akhiran /exec) terlebih dahulu.' };
@@ -125,17 +151,17 @@ class GasService {
         action: 'ping',
         spreadsheetId: cfg.spreadsheetId || '',
       });
-      if (data && data.success) {
+      if (data && (data.success || data.status === 'success')) {
         this.saveConfig({
           webAppUrl: targetUrl,
           spreadsheetId: data.spreadsheetId || cfg.spreadsheetId,
           status: 'CONNECTED',
           lastSyncTime: new Date().toISOString(),
         });
-        await dbSyncService.pushAll();
+        const ver = data.version ? ` (v${data.version})` : '';
         return {
           success: true,
-          message: `Terhubung ke Spreadsheet "${data.spreadsheetName || 'Google Sheets'}" melalui Google Apps Script!`,
+          message: `Terhubung ke Spreadsheet "${data.spreadsheetName || data.instansi || 'Google Sheets'}" melalui Google Apps Script${ver}!`,
         };
       }
       return { success: false, message: data?.message || 'Gagal memverifikasi koneksi GAS.' };
@@ -146,6 +172,7 @@ class GasService {
 
   async checkAuthStatus(): Promise<{
     supported: boolean;
+    needsUpgrade?: boolean;
     hasUsers: boolean;
     hasPasswordUsers: boolean;
     hasSuperAdmin: boolean;
@@ -174,12 +201,19 @@ class GasService {
           hasSuperAdmin: data.hasSuperAdmin !== undefined ? Boolean(data.hasSuperAdmin) : Boolean(data.hasPasswordUsers),
         };
       }
+      const rawMsg = String(data?.message || '');
+      const isOldScript =
+        rawMsg.toLowerCase().includes('tidak dikenali') ||
+        rawMsg.toLowerCase().includes('authstatus');
       return {
         supported: false,
+        needsUpgrade: isOldScript,
         hasUsers: true,
         hasPasswordUsers: false,
         hasSuperAdmin: false,
-        message: data?.message || 'Skrip Google Apps Script perlu diperbarui ke versi v3.2.',
+        message: isOldScript
+          ? 'Skrip Google Apps Script Anda masih versi lama (belum mendukung login v3.2). Perbarui Code.gs ke versi v3.2 di Apps Script lalu Deploy → Manage Deployments → Edit → New version.'
+          : rawMsg || 'Skrip Google Apps Script perlu diperbarui ke versi v3.2.',
       };
     } catch (err: any) {
       return {
@@ -202,13 +236,28 @@ class GasService {
     if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
       throw new Error('URL Web App Google Apps Script belum diatur.');
     }
-    const data = await this.gasPost(cfg.webAppUrl, {
+    let data = await this.gasPost(cfg.webAppUrl, {
       action: 'setupSuperAdmin',
       spreadsheetId: cfg.spreadsheetId || '',
       ...params,
     });
+    const firstMsg = String(data?.message || '').toLowerCase();
+    if ((!data || !data.success) && (firstMsg.includes('tidak dikenali') || firstMsg.includes('setupsuperadmin'))) {
+      // Backward compatibility for Code.gs v3.1 which uses action: "bootstrapAdmin"
+      data = await this.gasPost(cfg.webAppUrl, {
+        action: 'bootstrapAdmin',
+        spreadsheetId: cfg.spreadsheetId || '',
+        ...params,
+      });
+    }
     if (!data || !data.success || !data.token || !data.user) {
-      throw new Error(data?.message || 'Gagal membuat akun Super Admin pertama di Spreadsheet.');
+      const errMsg = String(data?.message || '');
+      if (errMsg.toLowerCase().includes('tidak dikenali')) {
+        throw new Error(
+          'Skrip Google Apps Script Anda belum versi v3.2 (aksi setupSuperAdmin belum dikenal). Klik "Lihat / Salin Code.gs v3.2" di bawah, perbarui Code.gs, lalu Deploy → Manage deployments → Edit → New version.'
+        );
+      }
+      throw new Error(errMsg || 'Gagal membuat akun Super Admin pertama di Google Spreadsheet.');
     }
     return { token: data.token as string, user: data.user as User };
   }
@@ -216,7 +265,7 @@ class GasService {
   async loginWithPassword(username: string, password: string): Promise<{ token: string; user: User }> {
     const cfg = await this.ensureConfigLoaded();
     if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
-      throw new Error('URL Web App Google Apps Script belum diatur untuk login di Hostinger.');
+      throw new Error('URL Web App Google Apps Script belum diatur.');
     }
     const data = await this.gasPost(cfg.webAppUrl, {
       action: 'login',
@@ -237,7 +286,7 @@ class GasService {
     }
     const token = getSessionToken();
     if (!token || !token.startsWith('gas.')) {
-      return { success: false, message: 'Sesi login Spreadsheet diperlukan untuk menyimpan password ke Sheets.' };
+      return { success: false, message: 'Sesi login GAS diperlukan untuk menyimpan password ke Spreadsheet. Silakan masuk ulang.' };
     }
     const data = await this.gasPost(cfg.webAppUrl, {
       action: 'setUserPassword',
@@ -248,7 +297,7 @@ class GasService {
     });
     return {
       success: Boolean(data?.success),
-      message: data?.message || (data?.success ? 'Password tersimpan di Spreadsheet.' : 'Gagal menyimpan password di Spreadsheet.'),
+      message: data?.message || (data?.success ? 'Password tersimpan di Google Spreadsheet.' : 'Gagal menyimpan password di Google Spreadsheet.'),
     };
   }
 
@@ -259,7 +308,7 @@ class GasService {
     }
     const token = getSessionToken();
     if (!token || !token.startsWith('gas.')) {
-      throw new Error('Sesi login Spreadsheet berakhir. Silakan masuk ulang.');
+      throw new Error('Sesi login GAS berakhir. Silakan masuk ulang.');
     }
     const data = await this.gasPost(cfg.webAppUrl, {
       action: 'changePassword',
@@ -279,42 +328,46 @@ class GasService {
     if (logoCfg) {
       storageService.saveLogoConfig(logoCfg);
     }
-    await dbSyncService.pushAll();
 
-    const active = this.getConfig();
-    if (active.webAppUrl && isValidGasUrl(active.webAppUrl)) {
-      try {
-        const res = await this.gasPost(active.webAppUrl, {
-          action: 'saveConfig',
-          spreadsheetId: active.spreadsheetId || '',
-          configs: {
-            gasConfig: active,
-            logoConfig: logoCfg || storageService.getLogoConfig(),
-            numberConfig: storageService.getNumberConfig(),
-          },
-        });
-        if (res && res.success) {
-          return {
-            success: true,
-            message: 'Konfigurasi global berhasil disimpan di server aplikasi dan sheet CONFIG_SISTEM Spreadsheet!',
-          };
-        }
-      } catch (err: any) {
-        return {
-          success: true,
-          message: `Konfigurasi tersimpan secara global di server aplikasi (sinkronisasi Spreadsheet tertunda: ${err?.message || 'periksa URL GAS'}).`,
-        };
-      }
+    const active = await this.ensureConfigLoaded();
+    if (!active.webAppUrl || !isValidGasUrl(active.webAppUrl)) {
+      return {
+        success: false,
+        message: 'Isi URL Web App Google Apps Script terlebih dahulu untuk menyimpan konfigurasi ke Google Spreadsheet.',
+      };
     }
 
-    return {
-      success: true,
-      message: 'Konfigurasi global berhasil disimpan. Isi URL Web App GAS untuk menyinkronkan ke Google Spreadsheet.',
-    };
+    try {
+      const res = await this.gasPost(active.webAppUrl, {
+        action: 'saveConfig',
+        spreadsheetId: active.spreadsheetId || '',
+        configs: {
+          gasConfig: active,
+          logoConfig: logoCfg || storageService.getLogoConfig(),
+          numberConfig: storageService.getNumberConfig(),
+          whatsappConfig: storageService.getWhatsappConfig(),
+        },
+      });
+      if (res && res.success) {
+        return {
+          success: true,
+          message: 'Konfigurasi global berhasil disimpan ke sheet CONFIG_SISTEM Google Spreadsheet!',
+        };
+      }
+      return {
+        success: false,
+        message: res?.message || 'Gagal menyimpan konfigurasi ke Google Spreadsheet.',
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: `Gagal menyinkronkan konfigurasi ke Google Spreadsheet: ${err?.message || 'periksa URL GAS'}.`,
+      };
+    }
   }
 
   async testDriveFolderAccess(folderId?: string): Promise<{ success: boolean; message: string }> {
-    const cfg = this.getConfig();
+    const cfg = await this.ensureConfigLoaded();
     const targetFolder = (folderId || cfg.driveFolderId || '').trim();
     if (!targetFolder) {
       return { success: false, message: 'ID Folder Google Drive belum diisi.' };
@@ -341,7 +394,7 @@ class GasService {
   }
 
   async triggerRemoteDatabaseSetup(url?: string): Promise<{ success: boolean; message: string }> {
-    const cfg = this.getConfig();
+    const cfg = await this.ensureConfigLoaded();
     const targetUrl = (url || cfg.webAppUrl || '').trim();
     if (!targetUrl) {
       return { success: false, message: 'Masukkan URL Web App Google Apps Script terlebih dahulu.' };
@@ -353,7 +406,6 @@ class GasService {
       });
       if (res && res.success) {
         this.saveConfig({ webAppUrl: targetUrl, status: 'CONNECTED', lastSyncTime: new Date().toISOString() });
-        await dbSyncService.pushAll();
         return { success: true, message: res.message || 'Seluruh sheet Google Spreadsheet berhasil dibuat.' };
       }
       return { success: false, message: res?.message || 'Gagal menjalankan setup database Spreadsheet.' };
@@ -362,116 +414,146 @@ class GasService {
     }
   }
 
+  private buildFullSyncPayload(cfg: GasConfig) {
+    const safeUsers = storageService.getUsers().map(({ password: _p, ...u }) => u);
+    return {
+      warehouses: storageService.getWarehouses(),
+      categories: storageService.getCategories(),
+      items: storageService.getItems(),
+      stocks: storageService.getStocks(),
+      users: safeUsers,
+      requests: storageService.getRequests(),
+      droppings: storageService.getDroppings(),
+      transactions: storageService.getTransactions(),
+      bastDocs: storageService.getBastDocs(),
+      sbbkDocs: storageService.getSbbkDocs(),
+      mutations: storageService.getMutations(),
+      opnames: storageService.getOpnames(),
+      proposals: storageService.getProposals(),
+      activityLogs: storageService.getActivityLogs(),
+      notifications: storageService.getNotifications(),
+      configs: {
+        gasConfig: cfg,
+        logoConfig: storageService.getLogoConfig(),
+        numberConfig: storageService.getNumberConfig(),
+        whatsappConfig: storageService.getWhatsappConfig(),
+      },
+    };
+  }
+
   async pushToSheets(): Promise<{ success: boolean; message: string }> {
-    // Persist to Node.js backend database when running on server mode
-    const dbRes = dbSyncService.isStaticHost()
-      ? { success: false, message: 'Mode Google Spreadsheet aktif.' }
-      : await dbSyncService.pushAll();
-    const cfg = await this.ensureConfigLoaded();
-    if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
-      return dbRes;
+    const waitStart = Date.now();
+    while (this.inFlightPush && Date.now() - waitStart < 5000) {
+      await new Promise((r) => setTimeout(r, 80));
     }
 
+    const cfg = await this.ensureConfigLoaded();
+    if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
+      return { success: false, message: 'URL Web App Google Apps Script belum diatur.' };
+    }
+
+    this.inFlightPush = true;
     try {
-      const safeUsers = storageService.getUsers().map(({ password: _p, ...u }) => u);
+      const payload = this.buildFullSyncPayload(cfg);
       const res = await this.gasPost(cfg.webAppUrl, {
         action: 'syncAll',
         spreadsheetId: cfg.spreadsheetId || '',
-        data: {
-          warehouses: storageService.getWarehouses(),
-          categories: storageService.getCategories(),
-          items: storageService.getItems(),
-          stocks: storageService.getStocks(),
-          users: safeUsers,
-          requests: storageService.getRequests(),
-          droppings: storageService.getDroppings(),
-          transactions: storageService.getTransactions(),
-          bastDocs: storageService.getBastDocs(),
-          sbbkDocs: storageService.getSbbkDocs(),
-          mutations: storageService.getMutations(),
-          opnames: storageService.getOpnames(),
-          proposals: storageService.getProposals(),
-          activityLogs: storageService.getActivityLogs(),
-          notifications: storageService.getNotifications(),
-          configs: {
-            gasConfig: cfg,
-            logoConfig: storageService.getLogoConfig(),
-            numberConfig: storageService.getNumberConfig(),
-          },
-        },
+        data: payload,
       });
       if (res && res.success) {
         this.saveConfig({ lastSyncTime: new Date().toISOString(), status: 'CONNECTED' });
+        this.lastStateDigest = '';
         return {
           success: true,
-          message: res.message || 'Seluruh data berhasil dikirim ke Google Spreadsheet.',
+          message: res.message || 'Seluruh data berhasil disimpan ke Google Spreadsheet.',
         };
       }
       return { success: false, message: res?.message || 'Gagal menyimpan data ke Google Spreadsheet.' };
     } catch (err: any) {
       return { success: false, message: err?.message || 'Gagal mengirim data ke Google Spreadsheet.' };
+    } finally {
+      this.inFlightPush = false;
+      if (this.pendingPush) {
+        this.scheduleAutoPush(400);
+      }
     }
+  }
+
+  async resetDatabaseEmpty(): Promise<{ success: boolean; message: string }> {
+    const cfg = await this.ensureConfigLoaded();
+    if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
+      return { success: false, message: 'URL Web App Google Apps Script belum diatur.' };
+    }
+    storageService.clearDummyData(true);
+    const res = await this.pushToSheets();
+    if (!res.success) {
+      return { success: false, message: res.message || 'Gagal mengosongkan data di Google Spreadsheet.' };
+    }
+    this.lastStateDigest = '';
+    await this.syncAllFromSheets();
+    return { success: true, message: 'Seluruh data transaksi & master berhasil dibersihkan dari Google Spreadsheet.' };
   }
 
   async syncAllData(): Promise<{ success: boolean; message: string }> {
     return this.pushToSheets();
   }
 
-  async syncAllFromSheets(): Promise<{ success: boolean; message: string; counts?: any }> {
-    const cfg = this.getConfig();
-    if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
-      const res = await dbSyncService.pullState(true);
-      return {
-        success: res.success,
-        message: res.message,
-        counts: res.state
-          ? {
-              items: res.state.items?.length || 0,
-              stocks: res.state.stocks?.length || 0,
-              warehouses: res.state.warehouses?.length || 0,
-              requests: res.state.requests?.length || 0,
-              droppings: res.state.droppings?.length || 0,
-              transactions: res.state.transactions?.length || 0,
-              users: res.state.users?.length || 0,
-            }
-          : undefined,
-      };
+  async syncAllFromSheets(silent = false): Promise<{ success: boolean; message: string; counts?: any }> {
+    if (this.inFlightPull || this.inFlightPush) {
+      return { success: false, message: 'Sinkronisasi sedang berjalan.' };
+    }
+    if (silent && this.lastPullFailedAt > 0 && Date.now() - this.lastPullFailedAt < 10000) {
+      return { success: false, message: 'Menunggu koneksi Google Apps Script stabil.' };
     }
 
+    const cfg = await this.ensureConfigLoaded();
+    if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
+      return { success: false, message: 'URL Web App Google Apps Script belum diatur.' };
+    }
+
+    this.inFlightPull = true;
     try {
       const res = await this.gasGet(cfg.webAppUrl, {
         action: 'getAllData',
         spreadsheetId: cfg.spreadsheetId || '',
       });
       if (!res || !res.success || !res.data) {
+        this.lastPullFailedAt = Date.now();
         return { success: false, message: res?.message || 'Gagal membaca data dari Google Spreadsheet.' };
       }
 
+      this.lastPullFailedAt = 0;
       const d = res.data;
-      const configs = d.configs || {};
-      storageService.hydrateFromServer({
-        warehouses: Array.isArray(d.warehouses) ? d.warehouses : undefined,
-        categories: Array.isArray(d.categories) ? d.categories : undefined,
-        items: Array.isArray(d.items) ? d.items : undefined,
-        stocks: Array.isArray(d.stocks) ? d.stocks : undefined,
-        users: Array.isArray(d.users) && d.users.length > 0 ? d.users : undefined,
-        requests: Array.isArray(d.requests) ? d.requests : undefined,
-        droppings: Array.isArray(d.droppings) ? d.droppings : undefined,
-        transactions: Array.isArray(d.transactions) ? d.transactions : undefined,
-        bastDocs: Array.isArray(d.bastDocs) ? d.bastDocs : undefined,
-        sbbkDocs: Array.isArray(d.sbbkDocs) ? d.sbbkDocs : undefined,
-        mutations: Array.isArray(d.mutations) ? d.mutations : undefined,
-        opnames: Array.isArray(d.opnames) ? d.opnames : undefined,
-        proposals: Array.isArray(d.proposals) ? d.proposals : undefined,
-        activityLogs: Array.isArray(d.activityLogs) ? d.activityLogs : undefined,
-        notifications: Array.isArray(d.notifications) ? d.notifications : undefined,
-        logoConfig: configs.logoConfig || undefined,
-        numberConfig: configs.numberConfig || undefined,
-      });
+      const digest = JSON.stringify(d);
+      const changed = digest !== this.lastStateDigest;
+      this.lastStateDigest = digest;
 
-      this.saveConfig({ lastSyncTime: new Date().toISOString(), status: 'CONNECTED' });
-      if (!dbSyncService.isStaticHost()) {
-        await dbSyncService.pushAll();
+      if (changed || !silent) {
+        const configs = d.configs || {};
+        storageService.hydrateFromServer({
+          warehouses: Array.isArray(d.warehouses) ? d.warehouses : undefined,
+          categories: Array.isArray(d.categories) ? d.categories : undefined,
+          items: Array.isArray(d.items) ? d.items : undefined,
+          stocks: Array.isArray(d.stocks) ? d.stocks : undefined,
+          users: Array.isArray(d.users) ? d.users : undefined,
+          requests: Array.isArray(d.requests) ? d.requests : undefined,
+          droppings: Array.isArray(d.droppings) ? d.droppings : undefined,
+          transactions: Array.isArray(d.transactions) ? d.transactions : undefined,
+          bastDocs: Array.isArray(d.bastDocs) ? d.bastDocs : undefined,
+          sbbkDocs: Array.isArray(d.sbbkDocs) ? d.sbbkDocs : undefined,
+          mutations: Array.isArray(d.mutations) ? d.mutations : undefined,
+          opnames: Array.isArray(d.opnames) ? d.opnames : undefined,
+          proposals: Array.isArray(d.proposals) ? d.proposals : undefined,
+          activityLogs: Array.isArray(d.activityLogs) ? d.activityLogs : undefined,
+          notifications: Array.isArray(d.notifications) ? d.notifications : undefined,
+          logoConfig: configs.logoConfig || undefined,
+          numberConfig: configs.numberConfig || undefined,
+          whatsappConfig: configs.whatsappConfig || undefined,
+        });
+        this.saveConfig({ lastSyncTime: new Date().toISOString(), status: 'CONNECTED' });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('sijajul_autosync_completed', { detail: { changed: true } }));
+        }
       }
 
       return {
@@ -488,19 +570,17 @@ class GasService {
         },
       };
     } catch (err: any) {
+      this.lastPullFailedAt = Date.now();
       return { success: false, message: err?.message || 'Gagal menarik data dari Google Spreadsheet.' };
+    } finally {
+      this.inFlightPull = false;
     }
   }
 
   async syncUsersFromSheets(replaceAll = false): Promise<{ success: boolean; message: string; users?: any[] }> {
-    const cfg = this.getConfig();
+    const cfg = await this.ensureConfigLoaded();
     if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
-      const res = await dbSyncService.pullState(true);
-      return {
-        success: res.success,
-        message: res.message,
-        users: storageService.getUsers(),
-      };
+      return { success: false, message: 'URL Web App Google Apps Script belum diatur.' };
     }
     try {
       const res = await this.gasGet(cfg.webAppUrl, {
@@ -510,8 +590,12 @@ class GasService {
       if (!res || !res.success || !Array.isArray(res.users)) {
         return { success: false, message: res?.message || 'Gagal membaca sheet PENGGUNA_SISTEM.' };
       }
-      const imported = storageService.importUsersFromSpreadsheetRows(res.users, storageService.getCurrentUser() || undefined, replaceAll);
-      await dbSyncService.pushAll();
+      const imported = storageService.importUsersFromSpreadsheetRows(
+        res.users,
+        storageService.getCurrentUser() || undefined,
+        replaceAll
+      );
+      await this.pushToSheets();
       return {
         success: imported.success,
         message: imported.message,
@@ -539,13 +623,11 @@ class GasService {
     type: string,
     fileName?: string
   ): Promise<{ success: boolean; url?: string; directUrl?: string; message: string }> {
-    const cfg = this.getConfig();
+    const cfg = await this.ensureConfigLoaded();
     if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
       return {
-        success: true,
-        url: base64Url,
-        directUrl: base64Url,
-        message: 'Logo siap disimpan secara global di server aplikasi.',
+        success: false,
+        message: 'URL Web App Google Apps Script belum diatur untuk unggah ke Google Drive.',
       };
     }
     try {
@@ -567,10 +649,8 @@ class GasService {
       return { success: false, message: res?.message || 'Gagal mengunggah logo ke Google Drive.' };
     } catch (err: any) {
       return {
-        success: true,
-        url: base64Url,
-        directUrl: base64Url,
-        message: `Logo disimpan langsung ke konfigurasi global (upload Drive tertunda: ${err?.message || 'periksa akses GAS'}).`,
+        success: false,
+        message: err?.message || 'Gagal mengunggah logo ke Google Drive.',
       };
     }
   }
@@ -580,15 +660,31 @@ class GasService {
     return this.saveGlobalConfig(this.getConfig(), logoConfig);
   }
 
-  startAutoSync(intervalSeconds = 1, onStatus?: (status: any) => void): void {
-    if (dbSyncService.isStaticHost()) return;
-    dbSyncService.startAutoRefresh(Math.max(1, intervalSeconds) * 1000, () => {
-      if (onStatus) onStatus({ ok: true });
-    });
+  startAutoSync(intervalSeconds = 5, onStatus?: (status: any) => void): void {
+    this.bindMutationListener();
+    this.stopAutoSync();
+    const safeIntervalMs = Math.max(5000, Math.round(intervalSeconds * 1000));
+    this.pollTimer = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (this.pendingPush) {
+        this.pendingPush = false;
+        await this.pushToSheets();
+        return;
+      }
+      const res = await this.syncAllFromSheets(true);
+      if (res.success && onStatus) onStatus({ ok: true });
+    }, safeIntervalMs);
   }
 
   stopAutoSync(): void {
-    dbSyncService.stopAutoRefresh();
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.pushTimer) {
+      clearTimeout(this.pushTimer);
+      this.pushTimer = null;
+    }
   }
 }
 

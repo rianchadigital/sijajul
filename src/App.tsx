@@ -1,9 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
 import { PanelLeftOpen, Loader2 } from 'lucide-react';
-import { auth, logOut, hasActiveSessionToken } from './lib/firebase';
+import { logOut, hasActiveSessionToken } from './lib/firebase';
 import { storageService } from './services/storageService';
-import { dbSyncService, BackendUnavailableError } from './services/dbSyncService';
 import { gasService } from './services/gasService';
 import { User } from './types';
 
@@ -100,71 +98,33 @@ export default function App() {
     setUnreadNotifsCount(unread);
   }, []);
 
-  // Listen to Firebase Auth state & start silent 1-second PostgreSQL background refresh
+  // Initialize GAS config once on startup; sessions remain token-verified in memory
   useEffect(() => {
     let active = true;
-    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+    void (async () => {
+      await gasService.ensureConfigLoaded();
       if (!active) return;
-      if (!fbUser) {
-        if (hasActiveSessionToken()) {
-          setAuthReady(true);
-          return;
+      if (hasActiveSessionToken()) {
+        const cached = storageService.getCurrentUser();
+        if (cached) {
+          setCurrentUser(cached);
+          refreshBadgesAndStats();
+          gasService.startAutoSync(5, () => {
+            refreshBadgesAndStats();
+            setSyncVersion((v) => v + 1);
+          });
         }
-        dbSyncService.stopAutoRefresh();
+      } else {
+        gasService.stopAutoSync();
         storageService.setCurrentUser(null);
         setCurrentUser(null);
-        setAuthReady(true);
-        return;
       }
-
-      try {
-        const user = await dbSyncService.fetchCurrentUser();
-        if (!active) return;
-        if (user) {
-          setCurrentUser(user);
-          await dbSyncService.pullState(true);
-          refreshBadgesAndStats();
-          setSyncVersion((v) => v + 1);
-          dbSyncService.startAutoRefresh(1000, () => {
-            refreshBadgesAndStats();
-            setSyncVersion((v) => v + 1);
-          });
-        } else {
-          setCurrentUser(null);
-        }
-      } catch (err) {
-        if (err instanceof BackendUnavailableError) {
-          const cached = storageService.getCurrentUser();
-          const fallbackUser: User = cached || {
-            id: `USR-${fbUser.uid.slice(0, 12)}`,
-            username: (fbUser.email || fbUser.uid).split('@')[0].toLowerCase(),
-            nama: fbUser.displayName || fbUser.email?.split('@')[0] || 'Pengguna Google',
-            email: fbUser.email || undefined,
-            jabatan: 'Pegawai',
-            unitKerja: 'Puskesmas Kepulauan Seribu Selatan',
-            tempatTugas: 'Puskesmas Kepulauan Seribu Selatan',
-            role: 'PEGAWAI',
-            statusAktif: true,
-          };
-          setCurrentUser(fallbackUser);
-          void gasService.syncAllFromSheets().then(() => {
-            if (!active) return;
-            refreshBadgesAndStats();
-            setSyncVersion((v) => v + 1);
-          });
-        } else {
-          console.error('Auth bootstrap error:', err);
-          setCurrentUser(storageService.getCurrentUser());
-        }
-      } finally {
-        if (active) setAuthReady(true);
-      }
-    });
+      setAuthReady(true);
+    })();
 
     return () => {
       active = false;
-      unsubscribe();
-      dbSyncService.stopAutoRefresh();
+      gasService.stopAutoSync();
     };
   }, [refreshBadgesAndStats]);
 
@@ -205,7 +165,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    dbSyncService.stopAutoRefresh();
+    gasService.stopAutoSync();
     storageService.setCurrentUser(null);
     await logOut();
     setCurrentUser(null);
@@ -227,12 +187,10 @@ export default function App() {
           setCurrentUser(u);
           setActiveView('dashboard');
           refreshBadgesAndStats();
-          if (!dbSyncService.isStaticHost()) {
-            dbSyncService.startAutoRefresh(1000, () => {
-              refreshBadgesAndStats();
-              setSyncVersion((v) => v + 1);
-            });
-          }
+          gasService.startAutoSync(5, () => {
+            refreshBadgesAndStats();
+            setSyncVersion((v) => v + 1);
+          });
         }}
       />
     );

@@ -373,10 +373,12 @@ class DbSyncService {
       this.staticHostDetected = true;
       throw new BackendUnavailableError();
     }
+    const data = isJsonResponse(res) ? await res.json().catch(() => ({})) : {};
     if (!res.ok) {
-      throw new Error('Gagal memeriksa status akun.');
+      const err = new Error(data.error || 'Gagal memeriksa status akun.');
+      (err as Error & { status?: number }).status = res.status;
+      throw err;
     }
-    const data = await res.json();
     this.staticHostDetected = false;
     return {
       hasUsers: Boolean(data.hasUsers),

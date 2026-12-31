@@ -18,19 +18,72 @@ export interface ActiveDbSourceInfo {
   };
 }
 
+function cleanEnvVal(value?: string): string {
+  const trimmed = (value || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function shouldUseSslForHost(host: string): boolean {
   const lower = host.toLowerCase();
-  if (lower.includes('supabase.co') || lower.includes('supabase.com')) return true;
-  if (process.env['SQL_SSL'] === 'true') return true;
+  if (
+    lower.includes('supabase.co') ||
+    lower.includes('supabase.com') ||
+    lower.includes('pooler.supabase.com') ||
+    lower.includes('neon.tech') ||
+    lower.includes('render.com')
+  ) {
+    return true;
+  }
+  if (cleanEnvVal(process.env['SQL_SSL']) === 'true') return true;
   return false;
 }
 
+export function getDbConfigIssue(): { code: string; message: string } | null {
+  const supabaseDbUrl = cleanEnvVal(process.env['SUPABASE_DB_URL']);
+  const databaseUrl = cleanEnvVal(process.env['DATABASE_URL']);
+  const chosenUrl = supabaseDbUrl || databaseUrl;
+
+  if (chosenUrl) {
+    const lower = chosenUrl.toLowerCase();
+    if (!lower.startsWith('postgres://') && !lower.startsWith('postgresql://')) {
+      return {
+        code: 'DB_INVALID_URL',
+        message:
+          'Format DATABASE_URL / SUPABASE_DB_URL di server hosting tidak valid. Gunakan URI koneksi PostgreSQL (awalan postgresql://), bukan URL HTTPS.',
+      };
+    }
+    return null;
+  }
+
+  const sqlHost = cleanEnvVal(process.env['SQL_HOST']);
+  const sqlUser = cleanEnvVal(process.env['SQL_USER']);
+  const sqlPassword = cleanEnvVal(process.env['SQL_PASSWORD']);
+  const sqlDbName = cleanEnvVal(process.env['SQL_DB_NAME']);
+  if (!sqlHost || !sqlUser || !sqlPassword || !sqlDbName) {
+    return {
+      code: 'DB_NOT_CONFIGURED',
+      message:
+        'Database belum dikonfigurasi di server hosting. Tambahkan SUPABASE_DB_URL / DATABASE_URL atau variabel SQL_* di pengaturan Secrets/Environment hosting.',
+    };
+  }
+  return null;
+}
+
 export function getActiveDbSource(): ActiveDbSourceInfo {
-  const supabaseDbUrl = (process.env['SUPABASE_DB_URL'] || '').trim();
-  const databaseUrl = (process.env['DATABASE_URL'] || '').trim();
-  const sqlHost = (process.env['SQL_HOST'] || '').trim();
+  const supabaseDbUrl = cleanEnvVal(process.env['SUPABASE_DB_URL']);
+  const databaseUrl = cleanEnvVal(process.env['DATABASE_URL']);
+  const sqlHost = cleanEnvVal(process.env['SQL_HOST']);
   const hasSqlHostVars = Boolean(
-    sqlHost && process.env['SQL_USER'] && process.env['SQL_PASSWORD'] && process.env['SQL_DB_NAME']
+    sqlHost &&
+      cleanEnvVal(process.env['SQL_USER']) &&
+      cleanEnvVal(process.env['SQL_PASSWORD']) &&
+      cleanEnvVal(process.env['SQL_DB_NAME'])
   );
   const hasSupabaseApiKeys = Boolean(
     process.env['SUPABASE_URL'] ||
@@ -44,8 +97,9 @@ export function getActiveDbSource(): ActiveDbSourceInfo {
     const lowerUrl = chosenUrl.toLowerCase();
     const isLocal = lowerUrl.includes('localhost') || lowerUrl.includes('127.0.0.1');
     const explicitDisable = lowerUrl.includes('sslmode=disable');
+    const explicitSsl = lowerUrl.includes('sslmode=require') || lowerUrl.includes('sslmode=no-verify');
     const isSupabase = lowerUrl.includes('supabase.co') || lowerUrl.includes('supabase.com');
-    const sslEnabled = !isLocal && !explicitDisable;
+    const sslEnabled = explicitSsl || (!isLocal && !explicitDisable);
     return {
       mode: 'external_url',
       provider: isSupabase ? 'supabase' : 'postgresql',
@@ -77,7 +131,7 @@ export function getActiveDbSource(): ActiveDbSourceInfo {
 export const createPool = () => {
   if (!global._postgresPool) {
     const info = getActiveDbSource();
-    const chosenUrl = (process.env['SUPABASE_DB_URL'] || process.env['DATABASE_URL'] || '').trim();
+    const chosenUrl = cleanEnvVal(process.env['SUPABASE_DB_URL']) || cleanEnvVal(process.env['DATABASE_URL']);
 
     if (chosenUrl) {
       global._postgresPool = new Pool({
@@ -87,14 +141,14 @@ export const createPool = () => {
         connectionTimeoutMillis: 15000,
       });
     } else {
-      const sqlHost = process.env['SQL_HOST'];
-      const sqlPort = Number(process.env['SQL_PORT'] || 5432);
+      const sqlHost = cleanEnvVal(process.env['SQL_HOST']);
+      const sqlPort = Number(cleanEnvVal(process.env['SQL_PORT']) || 5432);
       global._postgresPool = new Pool({
-        host: sqlHost,
+        host: sqlHost || undefined,
         port: Number.isFinite(sqlPort) ? sqlPort : 5432,
-        user: process.env['SQL_USER'],
-        password: process.env['SQL_PASSWORD'],
-        database: process.env['SQL_DB_NAME'],
+        user: cleanEnvVal(process.env['SQL_USER']) || undefined,
+        password: cleanEnvVal(process.env['SQL_PASSWORD']) || undefined,
+        database: cleanEnvVal(process.env['SQL_DB_NAME']) || undefined,
         ssl: info.sslEnabled ? { rejectUnauthorized: false } : false,
         max: 10,
         connectionTimeoutMillis: 15000,

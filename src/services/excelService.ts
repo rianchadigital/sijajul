@@ -253,25 +253,33 @@ export class ExcelService {
       ['Pcs', 'Satuan bijian/potongan tunggal'],
       ['Box', 'Kotak/dus kemasan'],
       ['Botol', 'Kemasan cairan/sirup'],
-      ['Tablet', 'Satuan butir obat tablet'],
-      ['Kapsul', 'Satuan butir obat kapsul'],
-      ['Strip', 'Satuan lembaran blister strip'],
-      ['Ampul', 'Obat suntik ampul kaca'],
-      ['Vial', 'Vial serbuk/cairan injeksi'],
+      ['pack', 'Satuan kotak'],
       ['Rim', '500 lembar kertas'],
       ['Set', 'Satu perangkat lengkap'],
       ['Roll', 'Gulungan plester/kassa/kabel'],
       ['Unit', 'Perangkat alat medis/elektronik'],
-      ['Galon', 'Kemasan jerigen/galon'],
+      ['Jerigen', 'Kemasan jerigen/galon'],
+      ['Dus', 'Kotak/dus kemasan'],
     ];
 
     const whHeaders = ['Kode Gudang', 'Nama Gudang', 'Tipe Gudang', 'Lokasi / Pulau'];
-    const whRows = warehouses.map((w) => [
-      w.kodeGudang || '',
-      w.namaGudang || '',
-      w.tipeGudang || '',
-      w.lokasiPulau || w.lokasi || '',
-    ]);
+    const defaultWhRows = [
+      ['GDG-545', 'Gudang Puskesmas Kepulauan Seribu Selatan', 'GUDANG_BESAR', 'Pulau Tidung'],
+      ['GDG-323', 'Gudang Pustu Pulau Tidung', 'SUB_GUDANG', 'Pulau Tidung'],
+      ['GDG-324', 'Gudang Pustu Pulau Pari', 'SUB_GUDANG', 'Pulau Pari'],
+      ['GDG-325', 'Gudang Pustu Pulau Lancang', 'SUB_GUDANG', 'Pulau Lancang'],
+      ['GDG-326', 'Gudang Pustu Pulau Untung Jawa', 'SUB_GUDANG', 'Pulau Untung Jawa'],
+      ['GDG-327', 'Gudang Puskesmas Keliling Pulau Payung', 'SUB_GUDANG', 'Pulau Payung'],
+    ];
+    const whRows =
+      warehouses && warehouses.length > 0
+        ? warehouses.map((w) => [
+            w.kodeGudang || '',
+            w.namaGudang || '',
+            w.tipeGudang || '',
+            w.lokasiPulau || w.lokasi || '',
+          ])
+        : defaultWhRows;
 
     const guideHeaders = ['Kolom', 'Wajib', 'Penjelasan'];
     const guideRows = [
@@ -689,8 +697,10 @@ export class ExcelService {
           const existingCodeMap = new Map<string, Item>();
           const existingNameMap = new Map<string, Item>();
           existingItems.forEach((item) => {
-            if (item.kodeBarang) existingCodeMap.set(item.kodeBarang.trim().toLowerCase(), item);
-            if (item.namaBarang) existingNameMap.set(item.namaBarang.trim().toLowerCase(), item);
+            const safeKode = toCellText(item?.kodeBarang);
+            const safeNama = toCellText(item?.namaBarang);
+            if (safeKode) existingCodeMap.set(safeKode.toLowerCase(), item);
+            if (safeNama) existingNameMap.set(safeNama.toLowerCase(), item);
           });
 
           // If the user explicitly chose a sheet, parse only that sheet

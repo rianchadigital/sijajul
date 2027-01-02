@@ -704,9 +704,21 @@ class StorageService {
     const uniqueItems: Item[] = [];
     for (const i of (rawItems || [])) {
       if (!i || !i.id) continue;
-      if (!seenIds.has(i.id)) {
-        seenIds.add(i.id);
-        uniqueItems.push(i);
+      const safeId = String(i.id);
+      if (!seenIds.has(safeId)) {
+        seenIds.add(safeId);
+        uniqueItems.push({
+          ...i,
+          id: safeId,
+          kodeBarang: i.kodeBarang !== undefined && i.kodeBarang !== null ? String(i.kodeBarang) : '',
+          namaBarang: i.namaBarang !== undefined && i.namaBarang !== null ? String(i.namaBarang) : '',
+          kategoriId: i.kategoriId !== undefined && i.kategoriId !== null ? String(i.kategoriId) : '',
+          kategoriNama: i.kategoriNama !== undefined && i.kategoriNama !== null ? String(i.kategoriNama) : '',
+          satuan: i.satuan !== undefined && i.satuan !== null ? String(i.satuan) : 'Pcs',
+          merk: i.merk !== undefined && i.merk !== null ? String(i.merk) : '',
+          spesifikasi: i.spesifikasi !== undefined && i.spesifikasi !== null ? String(i.spesifikasi) : '',
+          keterangan: i.keterangan !== undefined && i.keterangan !== null ? String(i.keterangan) : '',
+        });
       }
     }
     return uniqueItems;
@@ -837,13 +849,15 @@ class StorageService {
     const stocks = [...this.getStocks()];
 
     const categoryMap = new Map<string, Category>();
-    existingCategories.forEach(c => categoryMap.set(c.nama.trim().toLowerCase(), c));
+    existingCategories.forEach(c => categoryMap.set(String(c?.nama ?? '').trim().toLowerCase(), c));
 
     const itemCodeMap = new Map<string, Item>();
     const itemNameMap = new Map<string, Item>();
     existingItems.forEach(i => {
-      if (i.kodeBarang) itemCodeMap.set(i.kodeBarang.trim().toLowerCase(), i);
-      if (i.namaBarang) itemNameMap.set(i.namaBarang.trim().toLowerCase(), i);
+      const k = String(i?.kodeBarang ?? '').trim();
+      const n = String(i?.namaBarang ?? '').trim();
+      if (k) itemCodeMap.set(k.toLowerCase(), i);
+      if (n) itemNameMap.set(n.toLowerCase(), i);
     });
 
     let importedCount = 0;
@@ -853,10 +867,10 @@ class StorageService {
     const primaryGudangId = options.targetWarehouseId || (warehouses.find(w => w.tipeGudang === 'GUDANG_BESAR')?.id || 'GUDANG-001');
 
     importRows.forEach((row, idx) => {
-      if (!row.namaBarang || !row.namaBarang.trim()) return;
+      const cleanNama = String(row.namaBarang ?? '').trim();
+      if (!cleanNama) return;
 
-      const cleanNama = row.namaBarang.trim();
-      const cleanKategoriNama = (row.kategoriNama || 'Umum').trim();
+      const cleanKategoriNama = String(row.kategoriNama ?? 'Umum').trim() || 'Umum';
       const catKey = cleanKategoriNama.toLowerCase();
 
       // Ensure Category Exists or Create It
@@ -876,7 +890,7 @@ class StorageService {
       }
 
       // Check if existing
-      const cleanKode = (row.kodeBarang || '').trim();
+      const cleanKode = String(row.kodeBarang ?? '').trim();
       const matchByCode = cleanKode ? itemCodeMap.get(cleanKode.toLowerCase()) : undefined;
       const matchByName = itemNameMap.get(cleanNama.toLowerCase());
       const existing = matchByCode || matchByName;
@@ -929,8 +943,8 @@ class StorageService {
         };
 
         existingItems.push(targetItem);
-        itemCodeMap.set(targetItem.kodeBarang.toLowerCase(), targetItem);
-        itemNameMap.set(targetItem.namaBarang.toLowerCase(), targetItem);
+        itemCodeMap.set(String(targetItem.kodeBarang ?? '').toLowerCase(), targetItem);
+        itemNameMap.set(String(targetItem.namaBarang ?? '').toLowerCase(), targetItem);
         importedCount++;
       }
 

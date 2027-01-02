@@ -423,10 +423,10 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
       const priceStr = String(item.hargaSatuan || item.hargaEstimasi || '');
       const sumberStr = String(item.sumberAnggaran || 'APBD').toLowerCase();
       return (
-        item.namaBarang.toLowerCase().includes(q) ||
-        item.kodeBarang.toLowerCase().includes(q) ||
-        (item.merk && item.merk.toLowerCase().includes(q)) ||
-        item.kategoriNama.toLowerCase().includes(q) ||
+        String(item.namaBarang ?? '').toLowerCase().includes(q) ||
+        String(item.kodeBarang ?? '').toLowerCase().includes(q) ||
+        (item.merk && String(item.merk).toLowerCase().includes(q)) ||
+        String(item.kategoriNama ?? '').toLowerCase().includes(q) ||
         sumberStr.includes(q) ||
         priceStr.includes(q)
       );
@@ -1222,7 +1222,7 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
                     onChange={(e) => setSatuan(e.target.value)}
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-semibold text-slate-800"
                   >
-                    {['Pak', 'Paket', 'Buah', 'Pcs', 'Box', 'Botol', 'Rim', 'Ampul', 'Vial', 'Strip', 'Tablet', 'Set', 'Roll', 'Galon', 'Unit'].map(s => (
+                    {['Pak', 'Paket', 'Buah', 'Pcs', 'Box', 'Botol', 'Pack', 'Rim', 'Set', 'Roll', 'Unit', 'Jerigen', 'Dus', 'Ampul', 'Vial', 'Strip', 'Tablet', 'Galon'].map(s => (
                       <option key={s} value={s}>{s}</option>
                     ))}
                   </select>

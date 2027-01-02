@@ -284,7 +284,14 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
         errorCount: result.errorCount
       });
       if (result.totalRows === 0) {
-        showToast('Tidak ditemukan baris data barang yang cocok. Pastikan file memiliki kolom "Nama Barang".', 'error');
+        const hdrInfo =
+          result.detectedHeaders && result.detectedHeaders.length > 0
+            ? ` Kolom terbaca: ${result.detectedHeaders.slice(0, 8).join(', ')}.`
+            : '';
+        showToast(
+          `Tidak ditemukan baris data barang yang cocok di sheet "${result.detectedSheet || 'Utama'}". Pastikan file memiliki kolom "Nama Barang".${hdrInfo}`,
+          'error'
+        );
       } else {
         showToast(
           `Berhasil membaca ${result.totalRows} baris dari sheet "${result.detectedSheet || 'Utama'}" (header baris ${result.detectedHeaderRow || 1}).`,

@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import fs from 'fs';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -520,6 +521,122 @@ async function startServer() {
     } catch (error) {
       console.error('GET /api/db/connection-status error:', error);
       res.status(500).json({ error: 'Gagal memeriksa status koneksi database.' });
+    }
+  });
+
+  // Global Google Apps Script (GAS) Web App config — shared across all browsers
+  const GLOBAL_GAS_PATH = path.join(__dirname, 'public', 'global-config.json');
+  const DIST_GLOBAL_GAS_PATH = path.join(__dirname, 'dist', 'global-config.json');
+  const GAS_URL_PATTERN = /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/;
+
+  const readGlobalGasConfig = () => {
+    try {
+      if (!fs.existsSync(GLOBAL_GAS_PATH)) return {};
+      const parsed = JSON.parse(fs.readFileSync(GLOBAL_GAS_PATH, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const probeGasAuthStatus = async (url: string, spreadsheetId = '') => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const target = new URL(url);
+      target.searchParams.set('action', 'authStatus');
+      if (spreadsheetId) target.searchParams.set('spreadsheetId', spreadsheetId);
+      const r = await fetch(target.toString(), { method: 'GET', signal: controller.signal });
+      if (!r.ok) return { ok: false, supported: false, message: `GAS merespons HTTP ${r.status}.` };
+      const text = await r.text();
+      const json = JSON.parse(text);
+      return { ok: true, supported: Boolean(json && json.success), message: String(json?.message || '') };
+    } catch (err: any) {
+      return { ok: false, supported: false, message: err?.message || 'Tidak dapat menghubungi URL GAS.' };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  app.get('/api/global-gas-config', (_req, res) => {
+    const cfg = readGlobalGasConfig() as Record<string, unknown>;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      webAppUrl: typeof cfg['webAppUrl'] === 'string' ? cfg['webAppUrl'] : '',
+      spreadsheetId: typeof cfg['spreadsheetId'] === 'string' ? cfg['spreadsheetId'] : '',
+      driveFolderId: typeof cfg['driveFolderId'] === 'string' ? cfg['driveFolderId'] : '',
+      updatedAt: typeof cfg['updatedAt'] === 'string' ? cfg['updatedAt'] : '',
+    });
+  });
+
+  app.post('/api/global-gas-config', async (req, res) => {
+    try {
+      const webAppUrl = String(req.body?.webAppUrl || '').trim();
+      const spreadsheetId = String(req.body?.spreadsheetId || '').trim();
+      const driveFolderId = String(req.body?.driveFolderId || '').trim();
+      if (!GAS_URL_PATTERN.test(webAppUrl)) {
+        res.status(400).json({
+          error: 'URL Web App Google Apps Script harus berformat https://script.google.com/macros/s/.../exec',
+        });
+        return;
+      }
+
+      // Verify candidate URL actually supports Code.gs v3.2+ before saving globally
+      const candidateProbe = await probeGasAuthStatus(webAppUrl, spreadsheetId);
+      if (!candidateProbe.supported) {
+        res.status(400).json({
+          error:
+            candidateProbe.message ||
+            'URL GAS ini belum mendukung login v3.2/v3.3. Perbarui Code.gs lalu Deploy → New version terlebih dahulu.',
+        });
+        return;
+      }
+
+      const currentCfg = readGlobalGasConfig() as Record<string, unknown>;
+      const currentUrl = typeof currentCfg['webAppUrl'] === 'string' ? currentCfg['webAppUrl'].trim() : '';
+      if (currentUrl && currentUrl !== webAppUrl && GAS_URL_PATTERN.test(currentUrl)) {
+        // Only allow replacing an already-working global URL if caller has an active GAS session token
+        const currentProbe = await probeGasAuthStatus(
+          currentUrl,
+          typeof currentCfg['spreadsheetId'] === 'string' ? currentCfg['spreadsheetId'] : ''
+        );
+        if (currentProbe.supported) {
+          const authHeader = String(req.headers['authorization'] || '');
+          const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+          if (!token.startsWith('gas.')) {
+            res.status(401).json({
+              error: 'URL GAS global sudah aktif. Masuk sebagai Super Admin terlebih dahulu untuk menggantinya.',
+            });
+            return;
+          }
+        }
+      }
+
+      const nextCfg = {
+        ...currentCfg,
+        webAppUrl,
+        spreadsheetId: spreadsheetId || (typeof currentCfg['spreadsheetId'] === 'string' ? currentCfg['spreadsheetId'] : ''),
+        driveFolderId: driveFolderId || (typeof currentCfg['driveFolderId'] === 'string' ? currentCfg['driveFolderId'] : ''),
+        updatedAt: new Date().toISOString(),
+      };
+      const serialized = JSON.stringify(nextCfg, null, 2) + '\n';
+      fs.writeFileSync(GLOBAL_GAS_PATH, serialized, 'utf8');
+      if (fs.existsSync(path.dirname(DIST_GLOBAL_GAS_PATH))) {
+        fs.writeFileSync(DIST_GLOBAL_GAS_PATH, serialized, 'utf8');
+      }
+      res.json({
+        success: true,
+        config: {
+          webAppUrl: nextCfg.webAppUrl,
+          spreadsheetId: nextCfg.spreadsheetId,
+          driveFolderId: nextCfg.driveFolderId,
+          updatedAt: nextCfg.updatedAt,
+        },
+        message: 'URL Google Apps Script disimpan secara global untuk seluruh browser.',
+      });
+    } catch (err) {
+      console.error('POST /api/global-gas-config error:', err);
+      res.status(500).json({ error: 'Gagal menyimpan konfigurasi GAS global.' });
     }
   });
 

@@ -18,6 +18,7 @@ function isValidGasUrl(url: string): boolean {
 
 class GasService {
   private globalConfigLoaded = false;
+  private configLoadPromise: Promise<GasConfig> | null = null;
   private mutationListenerBound = false;
   private pushTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -46,32 +47,121 @@ class GasService {
     }, delayMs);
   }
 
-  async ensureConfigLoaded(): Promise<GasConfig> {
-    const current = this.getConfig();
-    if (current.webAppUrl && isValidGasUrl(current.webAppUrl)) {
-      return current;
+  async ensureConfigLoaded(forceRefresh = false): Promise<GasConfig> {
+    if (typeof window === 'undefined') return this.getConfig();
+    if (!forceRefresh && this.globalConfigLoaded) {
+      return this.getConfig();
     }
-    if (this.globalConfigLoaded || typeof window === 'undefined') {
-      return current;
+    if (!forceRefresh && this.configLoadPromise) {
+      return this.configLoadPromise;
     }
-    this.globalConfigLoaded = true;
+
+    const loader = (async () => {
+      const current = this.getConfig();
+      const applyRemoteConfig = (cfg: any) => {
+        const url = typeof cfg?.webAppUrl === 'string' ? cfg.webAppUrl.trim() : '';
+        if (url && isValidGasUrl(url)) {
+          this.saveConfig({
+            webAppUrl: url,
+            spreadsheetId: typeof cfg.spreadsheetId === 'string' ? cfg.spreadsheetId.trim() : current.spreadsheetId,
+            driveFolderId: typeof cfg.driveFolderId === 'string' ? cfg.driveFolderId.trim() : current.driveFolderId,
+            status: 'CONNECTED',
+          });
+          return true;
+        }
+        return false;
+      };
+
+      // 1. Prefer server-persisted global config so setting GAS once applies to EVERY browser automatically
+      try {
+        const res = await fetch('/api/global-gas-config', { cache: 'no-store' });
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && ct.includes('application/json')) {
+          const cfg = await res.json();
+          if (applyRemoteConfig(cfg)) {
+            this.globalConfigLoaded = true;
+            return this.getConfig();
+          }
+        }
+      } catch {
+        // Ignore on static hosting (Hostinger / GitHub Pages)
+      }
+
+      // 2. Fallback to static global-config.json (used by Hostinger / GitHub Pages deployments)
+      if (!current.webAppUrl || !isValidGasUrl(current.webAppUrl)) {
+        try {
+          const res = await fetch('./global-config.json', { cache: 'no-store' });
+          if (res.ok) {
+            const cfg = await res.json();
+            applyRemoteConfig(cfg);
+          }
+        } catch {
+          // Ignore if global-config.json is absent
+        }
+      }
+
+      this.globalConfigLoaded = true;
+      return this.getConfig();
+    })();
+
+    this.configLoadPromise = loader;
     try {
-      const res = await fetch('./global-config.json', { cache: 'no-store' });
-      if (!res.ok) return current;
-      const cfg = await res.json();
-      const url = typeof cfg?.webAppUrl === 'string' ? cfg.webAppUrl.trim() : '';
-      if (url && isValidGasUrl(url)) {
-        this.saveConfig({
-          webAppUrl: url,
-          spreadsheetId: typeof cfg.spreadsheetId === 'string' ? cfg.spreadsheetId.trim() : current.spreadsheetId,
-          driveFolderId: typeof cfg.driveFolderId === 'string' ? cfg.driveFolderId.trim() : current.driveFolderId,
-          status: 'CONNECTED',
-        });
+      return await loader;
+    } finally {
+      this.configLoadPromise = null;
+    }
+  }
+
+  async saveGlobalGasUrl(
+    webAppUrl: string,
+    spreadsheetId?: string,
+    driveFolderId?: string
+  ): Promise<{ savedGlobally: boolean; message: string }> {
+    const trimmed = String(webAppUrl || '').trim();
+    this.saveConfig({
+      webAppUrl: trimmed,
+      spreadsheetId: spreadsheetId !== undefined ? spreadsheetId.trim() : undefined,
+      driveFolderId: driveFolderId !== undefined ? driveFolderId.trim() : undefined,
+      status: 'CONNECTED',
+    });
+    this.globalConfigLoaded = true;
+
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const token = getSessionToken();
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+      const res = await fetch('/api/global-gas-config', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          webAppUrl: trimmed,
+          spreadsheetId: spreadsheetId || this.getConfig().spreadsheetId || '',
+          driveFolderId: driveFolderId || this.getConfig().driveFolderId || '',
+        }),
+      });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && ct.includes('application/json')) {
+        const data = await res.json();
+        return {
+          savedGlobally: Boolean(data?.success),
+          message: data?.message || 'URL GAS berhasil disimpan secara global untuk seluruh browser.',
+        };
+      }
+      if (ct.includes('application/json')) {
+        const data = await res.json().catch(() => ({}));
+        return {
+          savedGlobally: false,
+          message: data?.error || 'Tersimpan di browser ini saja.',
+        };
       }
     } catch {
-      // Ignore if global-config.json is absent
+      // Static hosting without Node server
     }
-    return this.getConfig();
+
+    return {
+      savedGlobally: false,
+      message: 'Tersimpan di browser ini. Untuk menyamakan ke semua browser di Hostinger/GitHub, unduh lalu unggah global-config.json dari menu Pengaturan.',
+    };
   }
 
   getConfig(): GasConfig {
@@ -100,7 +190,7 @@ class GasService {
     storageService.saveSheetsConfig(updated);
   }
 
-  private async gasGet(url: string, params: Record<string, string>): Promise<any> {
+  private async gasGet(url: string, params: Record<string, string>, timeoutMs = 15000): Promise<any> {
     if (!isValidGasUrl(url)) {
       throw new Error('URL Web App harus menggunakan HTTPS dari script.google.com dan berakhiran /exec.');
     }
@@ -108,35 +198,58 @@ class GasService {
     Object.entries(params).forEach(([k, v]) => {
       if (v) target.searchParams.set(k, v);
     });
-    const res = await fetch(target.toString(), { method: 'GET' });
-    if (!res.ok) {
-      throw new Error(`Endpoint Google Apps Script merespons status HTTP ${res.status}.`);
-    }
-    const text = await res.text();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return JSON.parse(text);
-    } catch {
-      throw new Error('Respons GAS bukan JSON valid. Pastikan Deployment disetel ke "Who has access: Anyone".');
+      const res = await fetch(target.toString(), { method: 'GET', signal: controller.signal });
+      if (!res.ok) {
+        throw new Error(`Endpoint Google Apps Script merespons status HTTP ${res.status}.`);
+      }
+      const text = await res.text();
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new Error('Respons GAS bukan JSON valid. Pastikan Deployment disetel ke "Who has access: Anyone".');
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error('Koneksi ke Google Apps Script terlalu lama (timeout). Coba ulangi.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  private async gasPost(url: string, body: Record<string, unknown>): Promise<any> {
+  private async gasPost(url: string, body: Record<string, unknown>, timeoutMs = 25000): Promise<any> {
     if (!isValidGasUrl(url)) {
       throw new Error('URL Web App harus menggunakan HTTPS dari script.google.com dan berakhiran /exec.');
     }
-    const res = await fetch(url.trim(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      throw new Error(`Endpoint Google Apps Script merespons status HTTP ${res.status}.`);
-    }
-    const text = await res.text();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return JSON.parse(text);
-    } catch {
-      throw new Error('Respons GAS bukan JSON valid. Pastikan Deployment disetel ke "Who has access: Anyone".');
+      const res = await fetch(url.trim(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`Endpoint Google Apps Script merespons status HTTP ${res.status}.`);
+      }
+      const text = await res.text();
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new Error('Respons GAS bukan JSON valid. Pastikan Deployment disetel ke "Who has access: Anyone".');
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error('Koneksi ke Google Apps Script terlalu lama (timeout). Coba ulangi.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -212,8 +325,8 @@ class GasService {
         hasPasswordUsers: false,
         hasSuperAdmin: false,
         message: isOldScript
-          ? 'Skrip Google Apps Script Anda masih versi lama (belum mendukung login v3.2). Perbarui Code.gs ke versi v3.2 di Apps Script lalu Deploy → Manage Deployments → Edit → New version.'
-          : rawMsg || 'Skrip Google Apps Script perlu diperbarui ke versi v3.2.',
+          ? 'Skrip Google Apps Script Anda masih versi lama (belum mendukung login v3.3). Perbarui Code.gs ke versi v3.3 di Apps Script lalu Deploy → Manage Deployments → Edit → New version.'
+          : rawMsg || 'Skrip Google Apps Script perlu diperbarui ke versi v3.3.',
       };
     } catch (err: any) {
       return {
@@ -254,7 +367,7 @@ class GasService {
       const errMsg = String(data?.message || '');
       if (errMsg.toLowerCase().includes('tidak dikenali')) {
         throw new Error(
-          'Skrip Google Apps Script Anda belum versi v3.2 (aksi setupSuperAdmin belum dikenal). Klik "Lihat / Salin Code.gs v3.2" di bawah, perbarui Code.gs, lalu Deploy → Manage deployments → Edit → New version.'
+          'Skrip Google Apps Script Anda belum versi v3.3 (aksi setupSuperAdmin belum dikenal). Klik "Lihat / Salin Code.gs v3.3" di bawah, perbarui Code.gs, lalu Deploy → Manage deployments → Edit → New version.'
         );
       }
       throw new Error(errMsg || 'Gagal membuat akun Super Admin pertama di Google Spreadsheet.');
@@ -301,6 +414,39 @@ class GasService {
     };
   }
 
+  async bulkSetUserPasswords(
+    newPassword: string,
+    onlyWithoutPassword = true
+  ): Promise<{ success: boolean; updatedCount?: number; message: string }> {
+    const cfg = await this.ensureConfigLoaded();
+    if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
+      return { success: false, message: 'URL Web App Google Apps Script belum diatur.' };
+    }
+    const token = getSessionToken();
+    if (!token || !token.startsWith('gas.')) {
+      return { success: false, message: 'Sesi login Super Admin GAS diperlukan. Silakan masuk ulang.' };
+    }
+    const data = await this.gasPost(cfg.webAppUrl, {
+      action: 'bulkSetUserPasswords',
+      spreadsheetId: cfg.spreadsheetId || '',
+      token,
+      newPassword,
+      onlyWithoutPassword,
+    });
+    const rawMsg = String(data?.message || '');
+    if (!data?.success && rawMsg.toLowerCase().includes('tidak dikenali')) {
+      return {
+        success: false,
+        message: 'Skrip Code.gs Anda belum v3.3. Perbarui Code.gs di Google Apps Script atau gunakan menu SI JAJUL → 4. Atur Password Awal Semua Pegawai.',
+      };
+    }
+    return {
+      success: Boolean(data?.success),
+      updatedCount: Number(data?.updatedCount || 0),
+      message: rawMsg || (data?.success ? 'Password massal berhasil disimpan di Google Spreadsheet.' : 'Gagal mengatur password massal.'),
+    };
+  }
+
   async changeOwnPassword(oldPassword: string, newPassword: string): Promise<{ ok: boolean }> {
     const cfg = await this.ensureConfigLoaded();
     if (!cfg.webAppUrl || !isValidGasUrl(cfg.webAppUrl)) {
@@ -324,7 +470,11 @@ class GasService {
   }
 
   async saveGlobalConfig(gasCfg: Partial<GasConfig>, logoCfg?: AppLogoConfig): Promise<{ success: boolean; message: string }> {
-    this.saveConfig(gasCfg);
+    if (gasCfg.webAppUrl && isValidGasUrl(gasCfg.webAppUrl)) {
+      await this.saveGlobalGasUrl(gasCfg.webAppUrl, gasCfg.spreadsheetId, gasCfg.driveFolderId);
+    } else {
+      this.saveConfig(gasCfg);
+    }
     if (logoCfg) {
       storageService.saveLogoConfig(logoCfg);
     }
@@ -351,7 +501,7 @@ class GasService {
       if (res && res.success) {
         return {
           success: true,
-          message: 'Konfigurasi global berhasil disimpan ke sheet CONFIG_SISTEM Google Spreadsheet!',
+          message: 'Konfigurasi global berhasil disimpan secara global & ke sheet CONFIG_SISTEM Google Spreadsheet!',
         };
       }
       return {

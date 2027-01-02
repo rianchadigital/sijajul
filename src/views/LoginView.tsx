@@ -43,7 +43,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
   const [noticeMessage, setNoticeMessage] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
-  // Inline GAS URL helper & v3.2 script viewer/copy helper
+  // Inline GAS URL helper & v3.3 script viewer/copy helper
   const [showGasConnect, setShowGasConnect] = useState(false);
   const [showGasCodeModal, setShowGasCodeModal] = useState(false);
   const [gasUrlInput, setGasUrlInput] = useState('');
@@ -89,7 +89,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
       setActiveForm('login');
       setNoticeMessage(
         gasStatus.message ||
-          'Pastikan URL Web App Google Apps Script (Code.gs v3.2) sudah terhubung dan di-deploy sebagai "Anyone".'
+          'Pastikan URL Web App Google Apps Script (Code.gs v3.3) sudah terhubung dan di-deploy sebagai "Anyone".'
       );
     }
   };
@@ -98,10 +98,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
     void detectGasBackend();
   }, []);
 
-  const finishAuthenticatedSession = async (user: UserType) => {
-    await gasService.syncAllFromSheets().catch(() => {});
+  const finishAuthenticatedSession = (user: UserType) => {
     storageService.setCurrentUser(user);
     onLoginSuccess(user);
+    // Sync full Spreadsheet data in the background so login opens the dashboard immediately
+    void gasService.syncAllFromSheets(true).catch(() => {});
   };
 
   const handlePasswordLogin = async (e: React.FormEvent) => {
@@ -118,7 +119,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
     try {
       const { token, user } = await gasService.loginWithPassword(cleanUser, password);
       setSessionToken(token);
-      await finishAuthenticatedSession(user);
+      finishAuthenticatedSession(user);
     } catch (err: any) {
       setErrorMessage(err?.message || 'Username/NIP atau password tidak sesuai di Google Apps Script.');
     } finally {
@@ -142,17 +143,23 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         setNeedsUpgrade(Boolean(status.needsUpgrade));
         setErrorMessage(
           status.message ||
-            'URL merespons tetapi belum mendukung login v3.2. Perbarui Code.gs di Apps Script lalu deploy ulang versi baru.'
+            'URL merespons tetapi belum mendukung login v3.3. Perbarui Code.gs di Apps Script lalu deploy ulang versi baru.'
         );
         return;
       }
+      // Persist globally so every other browser automatically uses this GAS URL
+      const globalRes = await gasService.saveGlobalGasUrl(trimmed);
       setAuthMode('gas');
       setNeedsUpgrade(false);
       setHasUsers(status.hasUsers);
       setHasSuperAdmin(status.hasSuperAdmin);
       setActiveForm(!status.hasSuperAdmin ? 'setup' : 'login');
       setShowGasConnect(false);
-      setNoticeMessage('Berhasil terhubung ke Google Apps Script v3.2. Silakan masuk atau buat akun Super Admin.');
+      setNoticeMessage(
+        globalRes.savedGlobally
+          ? 'Berhasil terhubung & disimpan secara global! Semua browser sekarang otomatis memakai Google Apps Script ini.'
+          : 'Berhasil terhubung ke Google Apps Script v3.3. Silakan masuk atau buat akun Super Admin.'
+      );
     } finally {
       setIsLoading(false);
     }
@@ -358,6 +365,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
                     <div className="flex-1 space-y-2">
                       <div className="font-medium">{errorMessage}</div>
                       {(errorMessage.toLowerCase().includes('tidak dikenali') ||
+                        errorMessage.toLowerCase().includes('v3.3') ||
                         errorMessage.toLowerCase().includes('v3.2') ||
                         errorMessage.toLowerCase().includes('setupsuperadmin')) && (
                         <button
@@ -366,7 +374,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
                           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 rounded-lg text-[11px] font-bold text-rose-100 cursor-pointer"
                         >
                           <Code2 className="w-3.5 h-3.5" />
-                          <span>Lihat &amp; Salin Code.gs v3.2</span>
+                          <span>Lihat &amp; Salin Code.gs v3.3</span>
                         </button>
                       )}
                     </div>
@@ -506,7 +514,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
                             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 rounded-lg text-[11px] font-bold text-amber-200 cursor-pointer"
                           >
                             <Code2 className="w-3.5 h-3.5" />
-                            <span>Lihat &amp; Salin Code.gs v3.2</span>
+                            <span>Lihat &amp; Salin Code.gs v3.3</span>
                           </button>
                         )}
                         <button
@@ -655,13 +663,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
               className="inline-flex items-center gap-1.5 text-[11px] font-bold text-teal-300 hover:text-teal-200 underline underline-offset-2 cursor-pointer"
             >
               <Code2 className="w-3.5 h-3.5" />
-              <span>Lihat / Salin Code.gs v3.2</span>
+              <span>Lihat / Salin Code.gs v3.3</span>
             </button>
           </div>
         </div>
       </div>
 
-      {/* Modal Viewer / Copy / Download Code.gs v3.2 */}
+      {/* Modal Viewer / Copy / Download Code.gs v3.3 */}
       {showGasCodeModal && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4"
@@ -675,7 +683,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
               <div>
                 <div className="flex items-center gap-2 text-white font-extrabold text-sm sm:text-base">
                   <Code2 className="w-4 h-4 text-teal-400" />
-                  <span>Kode Google Apps Script (Code.gs v3.2)</span>
+                  <span>Kode Google Apps Script (Code.gs v3.3)</span>
                 </div>
                 <p className="text-[11px] text-slate-400 mt-1">
                   Salin atau unduh kode ini → tempel menggantikan isi <strong className="text-slate-200">Code.gs</strong> di Apps Script → Simpan → <strong className="text-slate-200">Deploy → Manage deployments → ikon Edit → New version → Deploy</strong> (akses: <strong className="text-slate-200">Anyone</strong>).

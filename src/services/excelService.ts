@@ -314,7 +314,7 @@ export class ExcelService {
   }
 
   /**
-   * Parse uploaded Excel or CSV file to structured items for preview & import
+   * Parse uploaded Excel (.xlsx/.xls) or CSV (.csv) file to structured items for preview & import
    */
   static async parseItemsFromExcel(file: File, existingItems: Item[]): Promise<{
     items: ParsedImportItem[];
@@ -324,21 +324,73 @@ export class ExcelService {
     errorCount: number;
     detectedSheet?: string;
     detectedHeaderRow?: number;
+    detectedHeaders?: string[];
   }> {
+    const cleanHeaderText = (raw: unknown): string =>
+      String(raw ?? '')
+        .replace(/\u00a0/g, ' ')
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/\((?:wajib|opsional|optional|required|rp|idr|jika ada)[^)]*\)/gi, '')
+        .replace(/[*•]+/g, '')
+        .trim()
+        .toLowerCase();
+
+    const compactHeader = (text: string): string => text.replace(/[^a-z0-9]/g, '');
+
+    const parseIdNumber = (raw: unknown, fallback: number): number => {
+      if (typeof raw === 'number' && Number.isFinite(raw)) {
+        return Math.max(0, Math.round(raw));
+      }
+      let str = String(raw ?? '').replace(/rp\.?|idr|\s+/gi, '').trim();
+      if (!str) return fallback;
+      // Handle Indonesian "45.000,00" vs US "45,000.00" vs plain "45000.00"
+      if (str.includes('.') && str.includes(',')) {
+        if (str.lastIndexOf(',') > str.lastIndexOf('.')) {
+          str = str.replace(/\./g, '').replace(',', '.');
+        } else {
+          str = str.replace(/,/g, '');
+        }
+      } else if (str.includes(',')) {
+        const parts = str.split(',');
+        str = parts.length === 2 && parts[1].length <= 2 ? str.replace(',', '.') : str.replace(/,/g, '');
+      } else if (str.includes('.')) {
+        const parts = str.split('.');
+        if (!(parts.length === 2 && parts[1].length <= 2)) {
+          str = str.replace(/\./g, '');
+        }
+      }
+      const num = parseFloat(str.replace(/[^0-9.-]/g, ''));
+      return Number.isFinite(num) ? Math.max(0, Math.round(num)) : fallback;
+    };
+
     const HEADER_KEYWORDS = [
-      'nama barang', 'nama item', 'nama persediaan', 'uraian', 'deskripsi barang', 'nama',
-      'kode barang', 'kode item', 'kode', 'kategori', 'satuan', 'harga satuan', 'harga',
-      'sumber anggaran', 'stok awal', 'stok minimum', 'stok min', 'merk', 'spesifikasi'
+      'nama barang', 'nama obat', 'nama alkes', 'nama produk', 'nama item', 'nama persediaan',
+      'uraian barang', 'uraian', 'deskripsi barang', 'nama/jenis barang', 'nama',
+      'kode barang', 'kode obat', 'kode item', 'kode', 'sku',
+      'kategori', 'jenis barang', 'kelompok',
+      'satuan', 'unit', 'uom',
+      'harga satuan', 'harga beli', 'harga',
+      'sumber anggaran', 'anggaran', 'sumber dana',
+      'stok awal', 'saldo awal', 'saldo stok', 'stok minimum', 'stok min', 'merk', 'merek', 'spesifikasi', 'keterangan'
     ];
 
     const scoreRowAsHeader = (row: unknown[]): number => {
       if (!Array.isArray(row)) return 0;
       let score = 0;
-      for (const cell of row) {
-        const text = String(cell ?? '').trim().toLowerCase();
-        if (!text || text.length > 40) continue;
-        if (text === 'nama barang' || text === 'kode barang' || text === 'uraian') {
-          score += 5;
+      const nonEmpty = row.filter((c) => String(c ?? '').trim() !== '');
+      if (nonEmpty.length < 2) return 0;
+      for (const cell of nonEmpty) {
+        const text = cleanHeaderText(cell);
+        if (!text || text.length > 50) continue;
+        if (
+          text === 'nama barang' ||
+          text === 'nama obat' ||
+          text === 'kode barang' ||
+          text === 'uraian barang' ||
+          text === 'uraian' ||
+          text === 'nama item'
+        ) {
+          score += 6;
         } else if (HEADER_KEYWORDS.some((kw) => text === kw || text.includes(kw))) {
           score += 2;
         }
@@ -354,7 +406,6 @@ export class ExcelService {
       let best = { sheetName: workbook.SheetNames[0], headerRowIndex: 0, score: -1 };
       for (const sheetName of workbook.SheetNames) {
         const lowerName = sheetName.toLowerCase();
-        // Skip obvious guide/reference sheets unless it's the only sheet
         const isMetaSheet =
           workbook.SheetNames.length > 1 &&
           (lowerName.includes('petunjuk') || lowerName.includes('referensi') || lowerName.includes('panduan'));
@@ -363,10 +414,14 @@ export class ExcelService {
         const ws = workbook.Sheets[sheetName];
         if (!ws) continue;
         const rowsAoa = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
-        const maxScan = Math.min(rowsAoa.length, 15);
+        if (!rowsAoa || rowsAoa.length === 0) continue;
+        const maxScan = Math.min(rowsAoa.length, 30);
         for (let r = 0; r < maxScan; r++) {
           let score = scoreRowAsHeader(rowsAoa[r]);
           if (score > 0 && (lowerName.includes('template') || lowerName.includes('barang') || lowerName.includes('master'))) {
+            score += 2;
+          }
+          if (score > 0 && rowsAoa.length > r + 1) {
             score += 1;
           }
           if (score > best.score) {
@@ -377,13 +432,26 @@ export class ExcelService {
       return best;
     };
 
+    const isCsv = file.name.toLowerCase().endsWith('.csv') || file.type === 'text/csv';
+
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
 
       reader.onload = (e) => {
         try {
-          const data = new Uint8Array(e.target?.result as ArrayBuffer);
-          const workbook = XLSX.read(data, { type: 'array' });
+          let workbook: XLSX.WorkBook;
+          if (isCsv) {
+            const rawText = String(e.target?.result || '').replace(/^\uFEFF/, '');
+            const firstLine = rawText.split(/\r?\n/)[0] || '';
+            const semicolonCount = (firstLine.match(/;/g) || []).length;
+            const tabCount = (firstLine.match(/\t/g) || []).length;
+            const commaCount = (firstLine.match(/,/g) || []).length;
+            const fs = tabCount > semicolonCount && tabCount > commaCount ? '\t' : semicolonCount > commaCount ? ';' : ',';
+            workbook = XLSX.read(rawText, { type: 'string', FS: fs });
+          } else {
+            const data = new Uint8Array(e.target?.result as ArrayBuffer);
+            workbook = XLSX.read(data, { type: 'array' });
+          }
 
           if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
             resolve({ items: [], totalRows: 0, validCount: 0, updateCount: 0, errorCount: 0 });
@@ -392,8 +460,12 @@ export class ExcelService {
 
           const { sheetName, headerRowIndex } = findBestSheetAndHeader(workbook);
           const worksheet = workbook.Sheets[sheetName];
+          const rowsAoa = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1, defval: '' });
+          const headerRowRaw = Array.isArray(rowsAoa[headerRowIndex]) ? rowsAoa[headerRowIndex] : [];
+          const detectedHeaders = headerRowRaw
+            .map((h) => String(h ?? '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean);
 
-          // Parse JSON starting from the detected header row
           const rawRows: any[] = XLSX.utils.sheet_to_json(worksheet, {
             defval: '',
             range: headerRowIndex,
@@ -408,6 +480,7 @@ export class ExcelService {
               errorCount: 0,
               detectedSheet: sheetName,
               detectedHeaderRow: headerRowIndex + 1,
+              detectedHeaders,
             });
             return;
           }
@@ -427,42 +500,81 @@ export class ExcelService {
           rawRows.forEach((row, idx) => {
             const rowNumber = headerRowIndex + idx + 2;
 
-            const normalizedRow: Record<string, any> = {};
-            Object.keys(row).forEach((key) => {
-              const cleanKey = key.trim().toLowerCase();
-              normalizedRow[cleanKey] = row[key];
+            const entries: { key: string; compact: string; value: any }[] = Object.keys(row).map((key) => {
+              const cleaned = cleanHeaderText(key);
+              return { key: cleaned, compact: compactHeader(cleaned), value: row[key] };
             });
 
-            const getVal = (aliases: string[]): any => {
+            const getVal = (aliases: string[], allowSubstring = true): any => {
+              // Pass 1: exact / compact match
               for (const alias of aliases) {
                 const clean = alias.toLowerCase();
-                const compactAlias = clean.replace(/[^a-z0-9]/g, '');
-                for (const rowKey of Object.keys(normalizedRow)) {
-                  const compactKey = rowKey.replace(/[^a-z0-9]/g, '');
-                  if (rowKey === clean || compactKey === compactAlias) {
-                    const v = normalizedRow[rowKey];
-                    if (v !== '' && v !== null && v !== undefined) return v;
+                const comp = compactHeader(clean);
+                for (const entry of entries) {
+                  if ((entry.key === clean || entry.compact === comp) && entry.value !== '' && entry.value !== null && entry.value !== undefined) {
+                    return entry.value;
+                  }
+                }
+              }
+              // Pass 2: safe substring match for variations like "Nama Barang / Jasa" or "Nama Barang Katalog"
+              if (allowSubstring) {
+                for (const alias of aliases) {
+                  const comp = compactHeader(alias.toLowerCase());
+                  if (comp.length < 4) continue;
+                  for (const entry of entries) {
+                    if (entry.compact.includes(comp) && entry.value !== '' && entry.value !== null && entry.value !== undefined) {
+                      return entry.value;
+                    }
                   }
                 }
               }
               return '';
             };
 
-            const rawKode = String(getVal(['Kode Barang', 'Kode Item', 'Kode', 'Code', 'Item Code', 'ID Barang', 'SKU']) || '').trim();
-            const rawNama = String(getVal(['Nama Barang', 'Nama Barang Persediaan', 'Nama Item', 'Nama Persediaan', 'Uraian', 'Item Name', 'Deskripsi Barang', 'Nama', 'Name', 'Barang']) || '').trim();
-            const rawKategori = String(getVal(['Kategori', 'Kategori Barang', 'Category', 'Kelompok', 'Jenis Barang', 'Jenis']) || '').trim();
-            const rawSatuan = String(getVal(['Satuan', 'Satuan Barang', 'Unit', 'UOM', 'Sat']) || 'Buah').trim();
-            const rawMerk = String(getVal(['Merk / Pabrikan', 'Merk', 'Pabrikan', 'Brand', 'Pabrik', 'Produsen', 'Merek']) || '').trim();
-            const rawSpesifikasi = String(getVal(['Spesifikasi', 'Spesifikasi Detail', 'Spec', 'Kemasan', 'Ukuran']) || '').trim();
+            const rawKode = String(getVal(['Kode Barang', 'Kode Obat', 'Kode Item', 'Item Code', 'ID Barang', 'SKU', 'Kode'], false) || '').trim();
+            const rawNama = String(
+              getVal([
+                'Nama Barang',
+                'Nama Barang Persediaan',
+                'Nama Obat',
+                'Nama Alkes',
+                'Nama Produk',
+                'Nama Item',
+                'Nama Persediaan',
+                'Uraian Barang',
+                'Deskripsi Barang',
+                'Uraian',
+                'Item Name',
+                'Nama/Jenis Barang',
+                'Nama',
+              ]) || ''
+            ).trim();
+            const rawKategori = String(getVal(['Kategori Barang', 'Kategori', 'Category', 'Kelompok', 'Jenis Barang', 'Jenis']) || '').trim();
+            const rawSatuan = String(getVal(['Satuan Barang', 'Satuan', 'Unit', 'UOM', 'Sat']) || 'Buah').trim();
+            const rawMerk = String(getVal(['Merk / Pabrikan', 'Merk', 'Merek', 'Pabrikan', 'Brand', 'Pabrik', 'Produsen']) || '').trim();
+            const rawSpesifikasi = String(getVal(['Spesifikasi Detail', 'Spesifikasi', 'Spec', 'Kemasan', 'Ukuran']) || '').trim();
             const rawStokMin = getVal(['Stok Minimum', 'Stok Min', 'Min Stock', 'Minimal Stok', 'Batas Minimum']);
-            const rawStokAwal = getVal(['Stok Awal Gudang Besar', 'Stok Awal', 'Saldo Awal', 'Saldo Stok', 'Initial Stock', 'Stok Gudang Induk', 'Stok', 'Saldo', 'Jumlah', 'Qty']);
-            const rawHarga = getVal(['Harga Satuan (Rp)', 'Harga Satuan', 'Harga (Rp)', 'Hrg Satuan', 'Harga', 'Unit Price', 'Tarif', 'Harga Estimasi']);
-            const rawSumber = String(getVal(['Sumber Anggaran', 'Anggaran', 'Sumber Dana', 'Alokasi']) || '').trim().toUpperCase();
-            const rawKeterangan = String(getVal(['Keterangan', 'Keterangan Tambahan', 'Note', 'Notes', 'Catatan']) || '').trim();
+            const rawStokAwal = getVal([
+              'Stok Awal Gudang Besar',
+              'Stok Awal',
+              'Saldo Awal',
+              'Saldo Stok',
+              'Initial Stock',
+              'Stok Gudang Induk',
+              'Jumlah Stok',
+              'Stok',
+              'Saldo',
+              'Jumlah',
+              'Qty',
+            ]);
+            const rawHarga = getVal(['Harga Satuan', 'Harga Beli', 'Hrg Satuan', 'Harga Estimasi', 'Unit Price', 'Harga', 'Tarif']);
+            const rawSumber = String(getVal(['Sumber Anggaran', 'Sumber Dana', 'Anggaran', 'Alokasi']) || '').trim().toUpperCase();
+            const rawKeterangan = String(getVal(['Keterangan Tambahan', 'Keterangan', 'Catatan', 'Note', 'Notes']) || '').trim();
 
-            // Skip empty or repeated header rows
             if (!rawNama && !rawKode) return;
-            if (rawNama.toLowerCase() === 'nama barang' && rawKode.toLowerCase() === 'kode barang') return;
+            const lowerNama = rawNama.toLowerCase();
+            const lowerKode = rawKode.toLowerCase();
+            if (lowerNama === 'nama barang' || lowerKode === 'kode barang') return;
 
             const errors: string[] = [];
             const warnings: string[] = [];
@@ -473,15 +585,13 @@ export class ExcelService {
 
             const categoryName = rawKategori || 'Umum';
             const satuanClean = rawSatuan || 'Buah';
-            const parsedStokMin = parseInt(String(rawStokMin ?? '').replace(/[^0-9-]/g, ''), 10);
-            const stokMinNum = Number.isFinite(parsedStokMin) ? Math.max(0, parsedStokMin) : 10;
-            const parsedStokAwal = parseInt(String(rawStokAwal ?? '').replace(/[^0-9-]/g, ''), 10);
-            const stokAwalNum = Number.isFinite(parsedStokAwal) ? Math.max(0, parsedStokAwal) : 0;
-            const hargaClean = Math.max(0, parseInt(String(rawHarga || '').replace(/[^0-9]/g, ''), 10) || 0);
+            const stokMinNum = parseIdNumber(rawStokMin, 10);
+            const stokAwalNum = parseIdNumber(rawStokAwal, 0);
+            const hargaClean = parseIdNumber(rawHarga, 0);
             const sumberAnggaranClean = rawSumber.includes('BLUD') ? 'BLUD' : 'APBD';
 
-            const matchByCode = rawKode ? existingCodeMap.get(rawKode.toLowerCase()) : undefined;
-            const matchByName = existingNameMap.get(rawNama.toLowerCase());
+            const matchByCode = rawKode ? existingCodeMap.get(lowerKode) : undefined;
+            const matchByName = existingNameMap.get(lowerNama);
             const existingMatch = matchByCode || matchByName;
 
             let isExisting = false;
@@ -528,6 +638,7 @@ export class ExcelService {
             errorCount,
             detectedSheet: sheetName,
             detectedHeaderRow: headerRowIndex + 1,
+            detectedHeaders,
           });
         } catch (err: any) {
           reject(new Error(`Gagal membaca file Excel: ${err?.message || 'Format tidak valid'}`));
@@ -538,7 +649,11 @@ export class ExcelService {
         reject(new Error('Gagal membaca file dari komputer Anda.'));
       };
 
-      reader.readAsArrayBuffer(file);
+      if (isCsv) {
+        reader.readAsText(file, 'utf-8');
+      } else {
+        reader.readAsArrayBuffer(file);
+      }
     });
   }
 }

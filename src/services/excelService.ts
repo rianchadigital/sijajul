@@ -316,7 +316,11 @@ export class ExcelService {
   /**
    * Parse uploaded Excel (.xlsx/.xls) or CSV (.csv) file to structured items for preview & import
    */
-  static async parseItemsFromExcel(file: File, existingItems: Item[]): Promise<{
+  static async parseItemsFromExcel(
+    file: File,
+    existingItems: Item[],
+    preferredSheetName?: string
+  ): Promise<{
     items: ParsedImportItem[];
     totalRows: number;
     validCount: number;
@@ -325,23 +329,37 @@ export class ExcelService {
     detectedSheet?: string;
     detectedHeaderRow?: number;
     detectedHeaders?: string[];
+    sheetNames?: string[];
   }> {
     const cleanHeaderText = (raw: unknown): string =>
       String(raw ?? '')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
         .replace(/\u00a0/g, ' ')
         .replace(/[\r\n\t]+/g, ' ')
-        .replace(/\((?:wajib|opsional|optional|required|rp|idr|jika ada)[^)]*\)/gi, '')
-        .replace(/[*•]+/g, '')
+        .replace(/\((?:wajib|opsional|optional|required|rp|idr|jika ada|contoh[^)]*)[^)]*\)/gi, '')
+        .replace(/[*•:]+/g, ' ')
+        .replace(/\s+/g, ' ')
         .trim()
         .toLowerCase();
 
     const compactHeader = (text: string): string => text.replace(/[^a-z0-9]/g, '');
 
+    const toCellText = (raw: unknown): string => {
+      if (raw === null || raw === undefined) return '';
+      if (typeof raw === 'object') {
+        if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+          return raw.toISOString().slice(0, 10);
+        }
+        return '';
+      }
+      return String(raw).replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00a0/g, ' ').trim();
+    };
+
     const parseIdNumber = (raw: unknown, fallback: number): number => {
       if (typeof raw === 'number' && Number.isFinite(raw)) {
         return Math.max(0, Math.round(raw));
       }
-      let str = String(raw ?? '').replace(/rp\.?|idr|\s+/gi, '').trim();
+      let str = toCellText(raw).replace(/rp\.?|idr|\s+/gi, '').trim();
       if (!str) return fallback;
       // Handle Indonesian "45.000,00" vs US "45,000.00" vs plain "45000.00"
       if (str.includes('.') && str.includes(',')) {
@@ -363,6 +381,19 @@ export class ExcelService {
       return Number.isFinite(num) ? Math.max(0, Math.round(num)) : fallback;
     };
 
+    const EXACT_NAME_HEADERS = new Set([
+      'nama barang',
+      'nama barang persediaan',
+      'nama obat',
+      'nama alkes',
+      'nama produk',
+      'nama item',
+      'nama persediaan',
+      'uraian barang',
+      'deskripsi barang',
+      'nama/jenis barang',
+    ]);
+
     const HEADER_KEYWORDS = [
       'nama barang', 'nama obat', 'nama alkes', 'nama produk', 'nama item', 'nama persediaan',
       'uraian barang', 'uraian', 'deskripsi barang', 'nama/jenis barang', 'nama',
@@ -371,65 +402,261 @@ export class ExcelService {
       'satuan', 'unit', 'uom',
       'harga satuan', 'harga beli', 'harga',
       'sumber anggaran', 'anggaran', 'sumber dana',
-      'stok awal', 'saldo awal', 'saldo stok', 'stok minimum', 'stok min', 'merk', 'merek', 'spesifikasi', 'keterangan'
+      'stok awal', 'saldo awal', 'saldo stok', 'stok minimum', 'stok min',
+      'merk', 'merek', 'pabrikan', 'spesifikasi', 'keterangan'
     ];
+
+    const getSheetMatrix = (ws: XLSX.WorkSheet): { rows: unknown[][]; baseRow: number } => {
+      // Repair missing or truncated !ref by scanning real cell addresses when needed
+      let minR = Infinity;
+      let maxR = -1;
+      let minC = Infinity;
+      let maxC = -1;
+      for (const key of Object.keys(ws)) {
+        if (key.startsWith('!')) continue;
+        const addr = XLSX.utils.decode_cell(key);
+        if (addr.r < minR) minR = addr.r;
+        if (addr.r > maxR) maxR = addr.r;
+        if (addr.c < minC) minC = addr.c;
+        if (addr.c > maxC) maxC = addr.c;
+      }
+      if (maxR >= 0 && maxC >= 0) {
+        ws['!ref'] = XLSX.utils.encode_range({
+          s: { r: minR, c: minC },
+          e: { r: maxR, c: maxC },
+        });
+      }
+      const baseRow = ws['!ref'] ? XLSX.utils.decode_range(ws['!ref']).s.r : 0;
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+        header: 1,
+        defval: '',
+        raw: true,
+        blankrows: true,
+      });
+      return { rows, baseRow };
+    };
 
     const scoreRowAsHeader = (row: unknown[]): number => {
       if (!Array.isArray(row)) return 0;
+      const nonEmpty = row.filter((c) => toCellText(c) !== '');
+      if (nonEmpty.length === 0) return 0;
       let score = 0;
-      const nonEmpty = row.filter((c) => String(c ?? '').trim() !== '');
-      if (nonEmpty.length < 2) return 0;
+      let hasExplicitName = false;
       for (const cell of nonEmpty) {
         const text = cleanHeaderText(cell);
-        if (!text || text.length > 50) continue;
-        if (
-          text === 'nama barang' ||
-          text === 'nama obat' ||
-          text === 'kode barang' ||
-          text === 'uraian barang' ||
-          text === 'uraian' ||
-          text === 'nama item'
-        ) {
+        if (!text || text.length > 60) continue;
+        if (EXACT_NAME_HEADERS.has(text)) {
+          score += 8;
+          hasExplicitName = true;
+        } else if (text === 'kode barang' || text === 'kode obat' || text === 'uraian') {
           score += 6;
-        } else if (HEADER_KEYWORDS.some((kw) => text === kw || text.includes(kw))) {
+        } else if (HEADER_KEYWORDS.some((kw) => text === kw || (kw.length >= 4 && text.includes(kw)))) {
           score += 2;
         }
       }
+      // Require at least 2 filled columns unless one cell is explicitly "Nama Barang" / equivalent
+      if (nonEmpty.length < 2 && !hasExplicitName) return 0;
       return score;
     };
 
-    const findBestSheetAndHeader = (workbook: XLSX.WorkBook): {
-      sheetName: string;
-      headerRowIndex: number;
-      score: number;
-    } => {
-      let best = { sheetName: workbook.SheetNames[0], headerRowIndex: 0, score: -1 };
-      for (const sheetName of workbook.SheetNames) {
-        const lowerName = sheetName.toLowerCase();
-        const isMetaSheet =
-          workbook.SheetNames.length > 1 &&
-          (lowerName.includes('petunjuk') || lowerName.includes('referensi') || lowerName.includes('panduan'));
-        if (isMetaSheet) continue;
+    const parseSheetMatrix = (
+      sheetName: string,
+      ws: XLSX.WorkSheet,
+      existingCodeMap: Map<string, Item>,
+      existingNameMap: Map<string, Item>
+    ) => {
+      const { rows: rowsAoa, baseRow } = getSheetMatrix(ws);
+      if (!rowsAoa || rowsAoa.length === 0) {
+        return {
+          items: [] as ParsedImportItem[],
+          validCount: 0,
+          updateCount: 0,
+          errorCount: 0,
+          headerRowIndex: 0,
+          detectedHeaderRow: baseRow + 1,
+          detectedHeaders: [] as string[],
+          headerScore: 0,
+        };
+      }
 
-        const ws = workbook.Sheets[sheetName];
-        if (!ws) continue;
-        const rowsAoa = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
-        if (!rowsAoa || rowsAoa.length === 0) continue;
-        const maxScan = Math.min(rowsAoa.length, 30);
-        for (let r = 0; r < maxScan; r++) {
-          let score = scoreRowAsHeader(rowsAoa[r]);
-          if (score > 0 && (lowerName.includes('template') || lowerName.includes('barang') || lowerName.includes('master'))) {
-            score += 2;
-          }
-          if (score > 0 && rowsAoa.length > r + 1) {
-            score += 1;
-          }
-          if (score > best.score) {
-            best = { sheetName, headerRowIndex: r, score };
-          }
+      // Find best header row inside this sheet (scan up to 40 rows)
+      let bestRowIdx = 0;
+      let bestScore = -1;
+      const maxScan = Math.min(rowsAoa.length, 40);
+      for (let r = 0; r < maxScan; r++) {
+        let s = scoreRowAsHeader(rowsAoa[r]);
+        if (s > 0 && rowsAoa.length > r + 1) s += 1;
+        if (s > bestScore) {
+          bestScore = s;
+          bestRowIdx = r;
         }
       }
-      return best;
+
+      const headerRowRaw = Array.isArray(rowsAoa[bestRowIdx]) ? rowsAoa[bestRowIdx] : [];
+      const columns = headerRowRaw
+        .map((cell, idx) => {
+          const raw = toCellText(cell).replace(/\s+/g, ' ');
+          const key = cleanHeaderText(raw);
+          return { idx, raw, key, compact: compactHeader(key) };
+        })
+        .filter((col) => col.raw !== '');
+
+      const detectedHeaders = columns.map((c) => c.raw);
+
+      const parsedItems: ParsedImportItem[] = [];
+      let validCount = 0;
+      let updateCount = 0;
+      let errorCount = 0;
+
+      for (let r = bestRowIdx + 1; r < rowsAoa.length; r++) {
+        const row = rowsAoa[r];
+        if (!Array.isArray(row)) continue;
+
+        const rowNumber = baseRow + r + 1;
+
+        const getVal = (aliases: string[], allowSubstring = true): unknown => {
+          // Pass 1: exact / compact match
+          for (const alias of aliases) {
+            const clean = alias.toLowerCase();
+            const comp = compactHeader(clean);
+            for (const col of columns) {
+              if (col.key === clean || col.compact === comp) {
+                const v = row[col.idx];
+                if (v !== '' && v !== null && v !== undefined && toCellText(v) !== '') {
+                  return v;
+                }
+              }
+            }
+          }
+          // Pass 2: safe substring match for variations like "Nama Barang / Jasa" or "Nama Barang Katalog"
+          if (allowSubstring) {
+            for (const alias of aliases) {
+              const comp = compactHeader(alias.toLowerCase());
+              if (comp.length < 4) continue;
+              for (const col of columns) {
+                if (col.compact.includes(comp)) {
+                  const v = row[col.idx];
+                  if (v !== '' && v !== null && v !== undefined && toCellText(v) !== '') {
+                    return v;
+                  }
+                }
+              }
+            }
+          }
+          return '';
+        };
+
+        const rawKode = toCellText(getVal(['Kode Barang', 'Kode Obat', 'Kode Item', 'Item Code', 'ID Barang', 'SKU', 'Kode'], false));
+        const rawNama = toCellText(
+          getVal([
+            'Nama Barang',
+            'Nama Barang Persediaan',
+            'Nama Obat',
+            'Nama Alkes',
+            'Nama Produk',
+            'Nama Item',
+            'Nama Persediaan',
+            'Uraian Barang',
+            'Deskripsi Barang',
+            'Uraian',
+            'Item Name',
+            'Nama/Jenis Barang',
+            'Nama',
+          ])
+        );
+        const rawKategori = toCellText(getVal(['Kategori Barang', 'Kategori', 'Category', 'Kelompok', 'Jenis Barang', 'Jenis']));
+        const rawSatuan = toCellText(getVal(['Satuan Barang', 'Satuan', 'Unit', 'UOM', 'Sat'])) || 'Buah';
+        const rawMerk = toCellText(getVal(['Merk / Pabrikan', 'Merk', 'Merek', 'Pabrikan', 'Brand', 'Pabrik', 'Produsen']));
+        const rawSpesifikasi = toCellText(getVal(['Spesifikasi Detail', 'Spesifikasi', 'Spec', 'Kemasan', 'Ukuran']));
+        const rawStokMin = getVal(['Stok Minimum', 'Stok Min', 'Min Stock', 'Minimal Stok', 'Batas Minimum']);
+        const rawStokAwal = getVal([
+          'Stok Awal Gudang Besar',
+          'Stok Awal',
+          'Saldo Awal',
+          'Saldo Stok',
+          'Initial Stock',
+          'Stok Gudang Induk',
+          'Jumlah Stok',
+          'Stok',
+          'Saldo',
+          'Jumlah',
+          'Qty',
+        ]);
+        const rawHarga = getVal(['Harga Satuan', 'Harga Beli', 'Hrg Satuan', 'Harga Estimasi', 'Unit Price', 'Harga', 'Tarif']);
+        const rawSumber = toCellText(getVal(['Sumber Anggaran', 'Sumber Dana', 'Anggaran', 'Alokasi'])).toUpperCase();
+        const rawKeterangan = toCellText(getVal(['Keterangan Tambahan', 'Keterangan', 'Catatan', 'Note', 'Notes']));
+
+        if (!rawNama && !rawKode) continue;
+        const lowerNama = rawNama.toLowerCase();
+        const lowerKode = rawKode.toLowerCase();
+        // Skip repeated header row
+        if (lowerNama === 'nama barang' && (lowerKode === 'kode barang' || lowerKode === '')) continue;
+
+        const errors: string[] = [];
+        const warnings: string[] = [];
+
+        if (!rawNama) {
+          errors.push('Nama barang tidak boleh kosong.');
+        }
+
+        const categoryName = rawKategori || 'Umum';
+        const satuanClean = rawSatuan || 'Buah';
+        const stokMinNum = parseIdNumber(rawStokMin, 10);
+        const stokAwalNum = parseIdNumber(rawStokAwal, 0);
+        const hargaClean = parseIdNumber(rawHarga, 0);
+        const sumberAnggaranClean = rawSumber.includes('BLUD') ? 'BLUD' : 'APBD';
+
+        const matchByCode = rawKode ? existingCodeMap.get(lowerKode) : undefined;
+        const matchByName = rawNama ? existingNameMap.get(lowerNama) : undefined;
+        const existingMatch = matchByCode || matchByName;
+
+        let isExisting = false;
+        let status: 'VALID' | 'UPDATE' | 'INVALID' = 'VALID';
+
+        if (errors.length > 0) {
+          status = 'INVALID';
+          errorCount++;
+        } else if (existingMatch) {
+          isExisting = true;
+          status = 'UPDATE';
+          updateCount++;
+          warnings.push(`Barang sudah ada di master (${existingMatch.kodeBarang} - ${existingMatch.namaBarang}). Data akan diperbarui.`);
+        } else {
+          status = 'VALID';
+          validCount++;
+        }
+
+        parsedItems.push({
+          rowNumber,
+          kodeBarang: rawKode,
+          namaBarang: rawNama,
+          kategoriNama: categoryName,
+          satuan: satuanClean,
+          merk: rawMerk,
+          spesifikasi: rawSpesifikasi,
+          stokMinimum: stokMinNum,
+          stokAwalGudangBesar: stokAwalNum,
+          hargaSatuan: hargaClean,
+          sumberAnggaran: sumberAnggaranClean,
+          keterangan: rawKeterangan,
+          isExisting,
+          status,
+          errors,
+          warnings,
+        });
+      }
+
+      return {
+        items: parsedItems,
+        validCount,
+        updateCount,
+        errorCount,
+        headerRowIndex: bestRowIdx,
+        detectedHeaderRow: baseRow + bestRowIdx + 1,
+        detectedHeaders,
+        headerScore: bestScore,
+        sheetName,
+      };
     };
 
     const isCsv = file.name.toLowerCase().endsWith('.csv') || file.type === 'text/csv';
@@ -450,38 +677,12 @@ export class ExcelService {
             workbook = XLSX.read(rawText, { type: 'string', FS: fs });
           } else {
             const data = new Uint8Array(e.target?.result as ArrayBuffer);
-            workbook = XLSX.read(data, { type: 'array' });
+            workbook = XLSX.read(data, { type: 'array', cellDates: false });
           }
 
-          if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
-            resolve({ items: [], totalRows: 0, validCount: 0, updateCount: 0, errorCount: 0 });
-            return;
-          }
-
-          const { sheetName, headerRowIndex } = findBestSheetAndHeader(workbook);
-          const worksheet = workbook.Sheets[sheetName];
-          const rowsAoa = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1, defval: '' });
-          const headerRowRaw = Array.isArray(rowsAoa[headerRowIndex]) ? rowsAoa[headerRowIndex] : [];
-          const detectedHeaders = headerRowRaw
-            .map((h) => String(h ?? '').replace(/\s+/g, ' ').trim())
-            .filter(Boolean);
-
-          const rawRows: any[] = XLSX.utils.sheet_to_json(worksheet, {
-            defval: '',
-            range: headerRowIndex,
-          });
-
-          if (!rawRows || rawRows.length === 0) {
-            resolve({
-              items: [],
-              totalRows: 0,
-              validCount: 0,
-              updateCount: 0,
-              errorCount: 0,
-              detectedSheet: sheetName,
-              detectedHeaderRow: headerRowIndex + 1,
-              detectedHeaders,
-            });
+          const sheetNames = workbook.SheetNames || [];
+          if (sheetNames.length === 0) {
+            resolve({ items: [], totalRows: 0, validCount: 0, updateCount: 0, errorCount: 0, sheetNames: [] });
             return;
           }
 
@@ -492,153 +693,77 @@ export class ExcelService {
             if (item.namaBarang) existingNameMap.set(item.namaBarang.trim().toLowerCase(), item);
           });
 
-          const parsedItems: ParsedImportItem[] = [];
-          let validCount = 0;
-          let updateCount = 0;
-          let errorCount = 0;
-
-          rawRows.forEach((row, idx) => {
-            const rowNumber = headerRowIndex + idx + 2;
-
-            const entries: { key: string; compact: string; value: any }[] = Object.keys(row).map((key) => {
-              const cleaned = cleanHeaderText(key);
-              return { key: cleaned, compact: compactHeader(cleaned), value: row[key] };
+          // If the user explicitly chose a sheet, parse only that sheet
+          if (preferredSheetName && sheetNames.includes(preferredSheetName)) {
+            const res = parseSheetMatrix(
+              preferredSheetName,
+              workbook.Sheets[preferredSheetName],
+              existingCodeMap,
+              existingNameMap
+            );
+            resolve({
+              items: res.items,
+              totalRows: res.items.length,
+              validCount: res.validCount,
+              updateCount: res.updateCount,
+              errorCount: res.errorCount,
+              detectedSheet: preferredSheetName,
+              detectedHeaderRow: res.detectedHeaderRow,
+              detectedHeaders: res.detectedHeaders,
+              sheetNames,
             });
+            return;
+          }
 
-            const getVal = (aliases: string[], allowSubstring = true): any => {
-              // Pass 1: exact / compact match
-              for (const alias of aliases) {
-                const clean = alias.toLowerCase();
-                const comp = compactHeader(clean);
-                for (const entry of entries) {
-                  if ((entry.key === clean || entry.compact === comp) && entry.value !== '' && entry.value !== null && entry.value !== undefined) {
-                    return entry.value;
-                  }
-                }
-              }
-              // Pass 2: safe substring match for variations like "Nama Barang / Jasa" or "Nama Barang Katalog"
-              if (allowSubstring) {
-                for (const alias of aliases) {
-                  const comp = compactHeader(alias.toLowerCase());
-                  if (comp.length < 4) continue;
-                  for (const entry of entries) {
-                    if (entry.compact.includes(comp) && entry.value !== '' && entry.value !== null && entry.value !== undefined) {
-                      return entry.value;
-                    }
-                  }
-                }
-              }
-              return '';
-            };
+          // Evaluate all non-meta sheets (skip Petunjuk / Referensi / Panduan when multiple sheets exist)
+          const nonMetaSheets =
+            sheetNames.length > 1
+              ? sheetNames.filter((name) => {
+                  const lower = name.toLowerCase();
+                  return !lower.includes('petunjuk') && !lower.includes('referensi') && !lower.includes('panduan');
+                })
+              : sheetNames;
 
-            const rawKode = String(getVal(['Kode Barang', 'Kode Obat', 'Kode Item', 'Item Code', 'ID Barang', 'SKU', 'Kode'], false) || '').trim();
-            const rawNama = String(
-              getVal([
-                'Nama Barang',
-                'Nama Barang Persediaan',
-                'Nama Obat',
-                'Nama Alkes',
-                'Nama Produk',
-                'Nama Item',
-                'Nama Persediaan',
-                'Uraian Barang',
-                'Deskripsi Barang',
-                'Uraian',
-                'Item Name',
-                'Nama/Jenis Barang',
-                'Nama',
-              ]) || ''
-            ).trim();
-            const rawKategori = String(getVal(['Kategori Barang', 'Kategori', 'Category', 'Kelompok', 'Jenis Barang', 'Jenis']) || '').trim();
-            const rawSatuan = String(getVal(['Satuan Barang', 'Satuan', 'Unit', 'UOM', 'Sat']) || 'Buah').trim();
-            const rawMerk = String(getVal(['Merk / Pabrikan', 'Merk', 'Merek', 'Pabrikan', 'Brand', 'Pabrik', 'Produsen']) || '').trim();
-            const rawSpesifikasi = String(getVal(['Spesifikasi Detail', 'Spesifikasi', 'Spec', 'Kemasan', 'Ukuran']) || '').trim();
-            const rawStokMin = getVal(['Stok Minimum', 'Stok Min', 'Min Stock', 'Minimal Stok', 'Batas Minimum']);
-            const rawStokAwal = getVal([
-              'Stok Awal Gudang Besar',
-              'Stok Awal',
-              'Saldo Awal',
-              'Saldo Stok',
-              'Initial Stock',
-              'Stok Gudang Induk',
-              'Jumlah Stok',
-              'Stok',
-              'Saldo',
-              'Jumlah',
-              'Qty',
-            ]);
-            const rawHarga = getVal(['Harga Satuan', 'Harga Beli', 'Hrg Satuan', 'Harga Estimasi', 'Unit Price', 'Harga', 'Tarif']);
-            const rawSumber = String(getVal(['Sumber Anggaran', 'Sumber Dana', 'Anggaran', 'Alokasi']) || '').trim().toUpperCase();
-            const rawKeterangan = String(getVal(['Keterangan Tambahan', 'Keterangan', 'Catatan', 'Note', 'Notes']) || '').trim();
+          const candidateNames = nonMetaSheets.length > 0 ? nonMetaSheets : sheetNames;
 
-            if (!rawNama && !rawKode) return;
-            const lowerNama = rawNama.toLowerCase();
-            const lowerKode = rawKode.toLowerCase();
-            if (lowerNama === 'nama barang' || lowerKode === 'kode barang') return;
-
-            const errors: string[] = [];
-            const warnings: string[] = [];
-
-            if (!rawNama) {
-              errors.push('Nama barang tidak boleh kosong.');
+          let bestResult: (ReturnType<typeof parseSheetMatrix> & { sheetName: string; rankScore: number }) | null = null;
+          for (const name of candidateNames) {
+            const ws = workbook.Sheets[name];
+            if (!ws) continue;
+            const res = parseSheetMatrix(name, ws, existingCodeMap, existingNameMap);
+            const lower = name.toLowerCase();
+            const nameBonus =
+              lower.includes('template') || lower.includes('barang') || lower.includes('master') ? 2 : 0;
+            // Strongly prefer any sheet that actually contains parsed item rows
+            const rankScore = (res.items.length > 0 ? 10000 : 0) + res.headerScore * 10 + nameBonus + Math.min(res.items.length, 50);
+            if (!bestResult || rankScore > bestResult.rankScore) {
+              bestResult = { ...res, sheetName: name, rankScore };
             }
+          }
 
-            const categoryName = rawKategori || 'Umum';
-            const satuanClean = rawSatuan || 'Buah';
-            const stokMinNum = parseIdNumber(rawStokMin, 10);
-            const stokAwalNum = parseIdNumber(rawStokAwal, 0);
-            const hargaClean = parseIdNumber(rawHarga, 0);
-            const sumberAnggaranClean = rawSumber.includes('BLUD') ? 'BLUD' : 'APBD';
-
-            const matchByCode = rawKode ? existingCodeMap.get(lowerKode) : undefined;
-            const matchByName = existingNameMap.get(lowerNama);
-            const existingMatch = matchByCode || matchByName;
-
-            let isExisting = false;
-            let status: 'VALID' | 'UPDATE' | 'INVALID' = 'VALID';
-
-            if (errors.length > 0) {
-              status = 'INVALID';
-              errorCount++;
-            } else if (existingMatch) {
-              isExisting = true;
-              status = 'UPDATE';
-              updateCount++;
-              warnings.push(`Barang sudah ada di master (${existingMatch.kodeBarang} - ${existingMatch.namaBarang}). Data akan diperbarui.`);
-            } else {
-              status = 'VALID';
-              validCount++;
-            }
-
-            parsedItems.push({
-              rowNumber,
-              kodeBarang: rawKode || '',
-              namaBarang: rawNama,
-              kategoriNama: categoryName,
-              satuan: satuanClean,
-              merk: rawMerk,
-              spesifikasi: rawSpesifikasi,
-              stokMinimum: stokMinNum,
-              stokAwalGudangBesar: stokAwalNum,
-              hargaSatuan: hargaClean,
-              sumberAnggaran: sumberAnggaranClean,
-              keterangan: rawKeterangan,
-              isExisting,
-              status,
-              errors,
-              warnings,
+          if (!bestResult) {
+            resolve({
+              items: [],
+              totalRows: 0,
+              validCount: 0,
+              updateCount: 0,
+              errorCount: 0,
+              detectedSheet: sheetNames[0],
+              sheetNames,
             });
-          });
+            return;
+          }
 
           resolve({
-            items: parsedItems,
-            totalRows: parsedItems.length,
-            validCount,
-            updateCount,
-            errorCount,
-            detectedSheet: sheetName,
-            detectedHeaderRow: headerRowIndex + 1,
-            detectedHeaders,
+            items: bestResult.items,
+            totalRows: bestResult.items.length,
+            validCount: bestResult.validCount,
+            updateCount: bestResult.updateCount,
+            errorCount: bestResult.errorCount,
+            detectedSheet: bestResult.sheetName,
+            detectedHeaderRow: bestResult.detectedHeaderRow,
+            detectedHeaders: bestResult.detectedHeaders,
+            sheetNames,
           });
         } catch (err: any) {
           reject(new Error(`Gagal membaca file Excel: ${err?.message || 'Format tidak valid'}`));

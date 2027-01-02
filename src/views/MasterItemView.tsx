@@ -48,6 +48,10 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
     updateCount: 0,
     errorCount: 0
   });
+  const [importSheets, setImportSheets] = useState<string[]>([]);
+  const [selectedImportSheet, setSelectedImportSheet] = useState<string>('');
+  const [detectedHeaderRow, setDetectedHeaderRow] = useState<number>(1);
+  const [importErrorDetail, setImportErrorDetail] = useState<string>('');
 
   // Import Options
   const [updateExisting, setUpdateExisting] = useState(true);
@@ -259,6 +263,10 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
     setImportFile(null);
     setParsedRows([]);
     setImportStats({ totalRows: 0, validCount: 0, updateCount: 0, errorCount: 0 });
+    setImportSheets([]);
+    setSelectedImportSheet('');
+    setDetectedHeaderRow(1);
+    setImportErrorDetail('');
     setPreviewFilter('ALL');
     setImportSearch('');
     setShowImportModal(true);
@@ -269,14 +277,18 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
     showToast('Template Excel import master barang berhasil diunduh.', 'success');
   };
 
-  const processFile = async (file: File) => {
+  const processFile = async (file: File, preferredSheet?: string) => {
     if (!file) return;
     setImportFile(file);
     setIsParsing(true);
+    setImportErrorDetail('');
 
     try {
-      const result = await ExcelService.parseItemsFromExcel(file, items);
+      const result = await ExcelService.parseItemsFromExcel(file, items, preferredSheet);
       setParsedRows(result.items);
+      setImportSheets(result.sheetNames || []);
+      setSelectedImportSheet(result.detectedSheet || '');
+      setDetectedHeaderRow(result.detectedHeaderRow || 1);
       setImportStats({
         totalRows: result.totalRows,
         validCount: result.validCount,
@@ -287,19 +299,21 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
         const hdrInfo =
           result.detectedHeaders && result.detectedHeaders.length > 0
             ? ` Kolom terbaca: ${result.detectedHeaders.slice(0, 8).join(', ')}.`
-            : '';
-        showToast(
-          `Tidak ditemukan baris data barang yang cocok di sheet "${result.detectedSheet || 'Utama'}". Pastikan file memiliki kolom "Nama Barang".${hdrInfo}`,
-          'error'
-        );
+            : ' Tidak ada judul kolom terbaca.';
+        const msg = `Tidak ditemukan baris barang di sheet "${result.detectedSheet || 'Utama'}" (baris judul ${result.detectedHeaderRow || 1}).${hdrInfo}`;
+        setImportErrorDetail(msg);
+        showToast(msg, 'error');
       } else {
+        setImportErrorDetail('');
         showToast(
           `Berhasil membaca ${result.totalRows} baris dari sheet "${result.detectedSheet || 'Utama'}" (header baris ${result.detectedHeaderRow || 1}).`,
           'success'
         );
       }
     } catch (err: any) {
-      showToast(err?.message || 'Gagal membaca file Excel.', 'error');
+      const msg = err?.message || 'Gagal membaca file Excel.';
+      setImportErrorDetail(msg);
+      showToast(msg, 'error');
       setParsedRows([]);
       setImportStats({ totalRows: 0, validCount: 0, updateCount: 0, errorCount: 0 });
     } finally {
@@ -806,6 +820,50 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
                 </div>
               </div>
 
+              {/* Sheet selector & exact diagnostic info */}
+              {importFile && !isParsing && (importSheets.length > 1 || importErrorDetail) && (
+                <div className={`p-3 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                  importErrorDetail
+                    ? 'bg-rose-50 border-rose-200 text-rose-800'
+                    : 'bg-indigo-50/70 border-indigo-200 text-indigo-900'
+                }`}>
+                  <div className="flex items-start gap-2">
+                    {importErrorDetail ? (
+                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <Info className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                    )}
+                    <div className="leading-snug">
+                      {importErrorDetail ? (
+                        <span className="font-semibold">{importErrorDetail}</span>
+                      ) : (
+                        <span>
+                          Sheet aktif: <strong>{selectedImportSheet}</strong> (baris judul: <strong>{detectedHeaderRow}</strong>)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {importSheets.length > 1 && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <label className="text-[11px] font-bold whitespace-nowrap">Ganti Sheet:</label>
+                      <select
+                        value={selectedImportSheet}
+                        onChange={(e) => {
+                          const next = e.target.value;
+                          setSelectedImportSheet(next);
+                          if (importFile) void processFile(importFile, next);
+                        }}
+                        className="bg-white border border-slate-300 rounded-lg px-2 py-1 text-[11px] font-semibold text-slate-800"
+                      >
+                        {importSheets.map((s) => (
+                          <option key={s} value={s}>{s}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Step 2: Options Toolbar */}
               {parsedRows.length > 0 && (
                 <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-2.5">
@@ -976,7 +1034,7 @@ export const MasterItemView: React.FC<MasterItemViewProps> = ({ currentUser }) =
                   </span>
                 ) : importFile && !isParsing ? (
                   <span className="text-rose-600 font-semibold">
-                    Data belum terbaca. Pastikan file memiliki judul kolom &quot;Nama Barang&quot; lalu unggah ulang.
+                    {importErrorDetail || 'Data belum terbaca. Pastikan file memiliki judul kolom "Nama Barang" lalu unggah ulang.'}
                   </span>
                 ) : (
                   <span>Unggah file untuk melihat data dan melakukan validasi.</span>
